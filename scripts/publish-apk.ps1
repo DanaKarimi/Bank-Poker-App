@@ -45,8 +45,9 @@ $versionObj = [ordered]@{
     apkUrl      = "/releases/$versionedFileName"
     forceUpdate = $ForceUpdate
     whatsNew    = @(
-        "Instant 0ms Refresh & Group navigation via immutable asset caching",
-        "Two-wave staggered loading & auto-retry for cellular data and VPN"
+        "Added installed app version badge in Profile screen",
+        "Verified two-wave sync and instant asset caching",
+        "Minor UI polish for release v1.8"
     )
     sizeBytes   = $sizeBytes
     sizeMB      = $sizeMB

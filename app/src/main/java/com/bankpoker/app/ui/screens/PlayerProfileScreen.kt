@@ -313,6 +313,30 @@ fun PlayerProfileScreen(
                         }
                     }
                 }
+
+                // Subtle installed app version footer pill
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp, bottom = 16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            color = FeltCard.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(999.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.25f))
+                        ) {
+                            Text(
+                                text = "BankPoker v${com.bankpoker.app.BuildConfig.VERSION_NAME}",
+                                color = Cream.copy(alpha = 0.55f),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
