@@ -312,6 +312,8 @@ fun TableDetailScreen(
                     .fillMaxSize()
                     .nestedScroll(nestedScrollConnection)
             ) {
+                com.bankpoker.app.ui.components.OfflineSyncBanner()
+
                 // Collapsible Header: smoothly morphs between Expanded Header and Compact Bar
                 AnimatedContent(
                     targetState = isHeaderCollapsed,

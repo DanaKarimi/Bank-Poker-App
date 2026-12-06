@@ -323,6 +323,8 @@ fun GroupDetailScreen(
             Column(
                 modifier = Modifier.fillMaxSize()
             ) {
+                com.bankpoker.app.ui.components.OfflineSyncBanner(forceOffline = isOffline)
+
                 // Tab row
                 Row(
                     modifier = Modifier

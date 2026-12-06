@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { run, get, all } = require('../database/db');
 const { authenticateToken, requireAdmin, requireSuperAdmin } = require('../middleware/auth');
+const { idempotencyGuard } = require('../middleware/idempotency');
 const { generateInviteCode } = require('../utils/helpers');
 const { emitToGroup, emitToTable } = require('../socket');
 const { sendNotification } = require('../services/notifications');
@@ -1799,7 +1800,7 @@ router.patch('/:id/settlement/:recordId/paid', authenticateToken, handleToggleSe
  * (Requires Auth)
  * Record a payment between two players in a group
  */
-router.post('/:id/payments', authenticateToken, async (req, res) => {
+router.post('/:id/payments', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const groupId = req.params.id;
         const { fromPlayer, toPlayer, amount } = req.body;

@@ -45,9 +45,9 @@ $versionObj = [ordered]@{
     apkUrl      = "/releases/$versionedFileName"
     forceUpdate = $ForceUpdate
     whatsNew    = @(
-        "Added installed app version badge in Profile screen",
-        "Verified two-wave sync and instant asset caching",
-        "Minor UI polish for release v1.8"
+        "Full Offline-First mode: create tables, seat players, Buy-In, Exit & close tables offline",
+        "Zero-duplicate idempotent sync engine with automatic reconnect flush",
+        "Live offline queue counter & local-to-server ID mapping"
     )
     sizeBytes   = $sizeBytes
     sizeMB      = $sizeMB

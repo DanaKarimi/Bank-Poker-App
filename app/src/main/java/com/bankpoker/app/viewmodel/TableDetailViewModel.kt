@@ -69,6 +69,13 @@ class TableDetailViewModel(
                 Log.d("TableDetail", "Using local only for OFFLINE group on init: zero server interaction.")
             }
         }
+        viewModelScope.launch {
+            com.bankpoker.app.data.sync.NetworkMonitor.syncCompleted.collect {
+                if (isTableOnline()) {
+                    scheduleRefreshFromServer(delayMs = 250L)
+                }
+            }
+        }
     }
 
     /**
@@ -192,6 +199,14 @@ class TableDetailViewModel(
         inFlightRefreshJob = viewModelScope.launch {
             if (!isTableOnline()) {
                 Log.d("TableDetail", "Using local only for OFFLINE group: table $tableId is OFFLINE. Skipping server sync.")
+                onComplete?.invoke(true, null)
+                return@launch
+            }
+
+            // Refresh barrier: never overwrite local Room state while unsynced outbox operations exist
+            if (repository.getPendingOutboxCount() > 0) {
+                Log.d("TableDetail", "Refresh barrier: skipping server pull while outbox has pending ops")
+                loadTableData()
                 onComplete?.invoke(true, null)
                 return@launch
             }
@@ -377,11 +392,39 @@ class TableDetailViewModel(
 
     fun fetchGroupMembers() {
         val gId = uiState.value.table?.groupId
-        if (gId.isNullOrBlank() || remoteRepository == null) return
+        if (gId.isNullOrBlank()) return
         viewModelScope.launch {
+            // Load cached group members from Room first for instant offline availability
+            val cached = repository.getCachedGroupMembers(gId)
+            if (cached.isNotEmpty()) {
+                _groupMembers.value = cached.map { c ->
+                    com.bankpoker.app.data.remote.dto.GroupMemberDto(
+                        userId = c.userId,
+                        username = c.username,
+                        displayName = c.displayName,
+                        avatarId = c.avatarId,
+                        role = c.role
+                    )
+                }
+            }
+            if (remoteRepository == null) return@launch
             val res = remoteRepository.getGroupMembers(gId)
             if (res.isSuccess) {
-                _groupMembers.value = res.getOrNull() ?: emptyList()
+                val fresh = res.getOrNull() ?: emptyList()
+                _groupMembers.value = fresh
+                repository.cacheGroupMembers(
+                    gId,
+                    fresh.map { m ->
+                        com.bankpoker.app.data.local.entity.CachedGroupMember(
+                            groupId = gId,
+                            userId = m.userId,
+                            username = m.username,
+                            displayName = m.displayName,
+                            avatarId = m.avatarId,
+                            role = m.role
+                        )
+                    }
+                )
             }
         }
     }
@@ -390,15 +433,17 @@ class TableDetailViewModel(
         viewModelScope.launch {
             val cleanName = if (userId.isNullOrBlank()) name.trim().uppercase() else name.trim()
             Log.d("TableDetail", "Adding player to table $tableId: $cleanName (userId=$userId)")
-            repository.addPlayer(tableId, cleanName)
+            val localPlayer = repository.addPlayer(tableId, cleanName)
             onRefreshCounts?.invoke()
 
             if (isTableOnline()) {
-                val remoteResult = remoteRepository?.addTablePlayer(tableId, cleanName, userId)
+                val resolvedTableId = repository.resolveServerId(tableId)
+                val remoteResult = remoteRepository?.addTablePlayer(resolvedTableId, cleanName, userId)
                 if (remoteResult != null && remoteResult.isSuccess) {
                     val serverPlayerObj = remoteResult.getOrNull()?.getAsJsonObject("player")
                     val serverPlayerId = serverPlayerObj?.get("id")?.asString
                     if (serverPlayerId != null) {
+                        repository.saveSyncIdMapping(localPlayer.id, serverPlayerId, "PLAYER")
                         val localDuplicates = repository.getPlayersForTableOnce(tableId).filter {
                             it.name.equals(cleanName, ignoreCase = true)
                         }
@@ -418,7 +463,13 @@ class TableDetailViewModel(
                     onResult?.invoke(true, null)
                 } else {
                     val errorMsg = remoteResult?.exceptionOrNull()?.message
-                    Log.w("TableDetail", "Server addTablePlayer note: $errorMsg (saved locally)")
+                    Log.w("TableDetail", "Server addTablePlayer offline/failed: $errorMsg — queuing ADD_PLAYER in outbox")
+                    val payload = org.json.JSONObject().apply {
+                        put("tableId", tableId)
+                        put("name", cleanName)
+                        if (!userId.isNullOrBlank()) put("userId", userId)
+                    }
+                    repository.enqueueOutbox("ADD_PLAYER", localPlayer.id, payload.toString())
                     onResult?.invoke(true, null)
                 }
             } else {
@@ -500,8 +551,38 @@ class TableDetailViewModel(
                     onResult?.invoke(true, null)
                 } else {
                     val error = remoteResult?.exceptionOrNull()?.message ?: "Direct buy-in failed"
-                    Log.e("TableDetail", "Direct online buy-in failed: $error")
-                    onResult?.invoke(false, error)
+                    if (com.bankpoker.app.data.sync.SyncOutboxManager.isPermanentClientError(error)) {
+                        Log.e("TableDetail", "Direct online buy-in rejected: $error")
+                        onResult?.invoke(false, error)
+                    } else {
+                        Log.w("TableDetail", "Offline buy-in fallback: saving locally & enqueueing BUY_IN ($error)")
+                        val pId = targetPlayerId ?: run {
+                            val p = repository.addPlayer(tableId, targetName ?: "Player")
+                            p.id
+                        }
+                        repository.updatePlayerStatus(pId, "PLAYING")
+                        val localBuyInId = UUID.randomUUID().toString()
+                        val buyIn = BuyIn(
+                            id = localBuyInId,
+                            tableId = tableId,
+                            playerId = pId,
+                            amount = amount,
+                            note = note ?: "Offline Buy-In",
+                            createdAt = System.currentTimeMillis()
+                        )
+                        repository.insertOrUpdateBuyIns(listOf(buyIn))
+                        val payload = org.json.JSONObject().apply {
+                            put("tableId", tableId)
+                            put("playerId", pId)
+                            if (!targetName.isNullOrBlank()) put("playerName", targetName)
+                            put("amount", amount)
+                            if (!note.isNullOrBlank()) put("note", note)
+                        }
+                        repository.enqueueOutbox("BUY_IN", localBuyInId, payload.toString())
+                        loadTableData()
+                        onRefreshCounts?.invoke()
+                        onResult?.invoke(true, null)
+                    }
                 }
             } else {
                 Log.d("TableDetail", "Using local addBuyIn for player: $targetPlayerId / $targetName, amount: $amount")
@@ -594,8 +675,38 @@ class TableDetailViewModel(
                     onResult?.invoke(true, null)
                 } else {
                     val error = remoteResult?.exceptionOrNull()?.message ?: "Direct exit failed"
-                    Log.e("TableDetail", "Direct online exit failed: $error")
-                    onResult?.invoke(false, error)
+                    if (com.bankpoker.app.data.sync.SyncOutboxManager.isPermanentClientError(error)) {
+                        Log.e("TableDetail", "Direct online exit rejected: $error")
+                        onResult?.invoke(false, error)
+                    } else {
+                        Log.w("TableDetail", "Offline exit fallback: saving locally & enqueueing EXIT ($error)")
+                        val pId = targetPlayerId ?: run {
+                            val p = repository.addPlayer(tableId, targetName ?: "Player")
+                            p.id
+                        }
+                        val localExitId = UUID.randomUUID().toString()
+                        val exitRecord = ExitRecord(
+                            id = localExitId,
+                            tableId = tableId,
+                            playerId = pId,
+                            amount = amount,
+                            note = note ?: "Offline Exit",
+                            createdAt = System.currentTimeMillis()
+                        )
+                        repository.insertOrUpdateExitRecords(listOf(exitRecord))
+                        repository.updatePlayerStatus(pId, "EXITED")
+                        val payload = org.json.JSONObject().apply {
+                            put("tableId", tableId)
+                            put("playerId", pId)
+                            if (!targetName.isNullOrBlank()) put("playerName", targetName)
+                            put("amount", amount)
+                            if (!note.isNullOrBlank()) put("note", note)
+                        }
+                        repository.enqueueOutbox("EXIT", localExitId, payload.toString())
+                        loadTableData()
+                        onRefreshCounts?.invoke()
+                        onResult?.invoke(true, null)
+                    }
                 }
             } else {
                 Log.d("TableDetail", "Using local addExitRecord for player: $targetPlayerId / $targetName, amount: $amount")
@@ -667,8 +778,17 @@ class TableDetailViewModel(
                     onResult?.invoke(true, null)
                 } else {
                     val error = result?.exceptionOrNull()?.message ?: "Failed to close table on server"
-                    Log.e("TableDetail", "Server close failed: $error")
-                    onResult?.invoke(false, error)
+                    if (com.bankpoker.app.data.sync.SyncOutboxManager.isPermanentClientError(error)) {
+                        Log.e("TableDetail", "Server close rejected: $error")
+                        onResult?.invoke(false, error)
+                    } else {
+                        Log.w("TableDetail", "Offline closeTable fallback: closing locally & enqueueing CLOSE_TABLE ($error)")
+                        repository.closeTableAndApplyToGroup(tableId)
+                        repository.enqueueOutbox("CLOSE_TABLE", tableId, "{}")
+                        loadTableData()
+                        onRefreshCounts?.invoke()
+                        onResult?.invoke(true, null)
+                    }
                 }
             } else {
                 Log.d("TableDetail", "Using local only for OFFLINE group: closing table locally: $tableId")
@@ -711,6 +831,17 @@ class TableDetailViewModel(
             repository.updateBuyIn(buyIn)
             loadTableData()
 
+            // If this buy-in was created offline and is still PENDING in outbox, mutate its payload in-place
+            val pendingCreate = repository.findPendingOutboxByTargetId(buyIn.id, setOf("BUY_IN", "ADD_BUYIN"))
+            if (pendingCreate != null) {
+                val existingPayload = org.json.JSONObject(pendingCreate.payloadJson).apply {
+                    put("amount", buyIn.amount)
+                    put("note", buyIn.note ?: "")
+                }
+                repository.updateOutboxOperation(pendingCreate.copy(payloadJson = existingPayload.toString()))
+                return@launch
+            }
+
             val payload = org.json.JSONObject().apply {
                 put("tableId", buyIn.tableId)
                 put("buyInId", buyIn.id)
@@ -719,9 +850,11 @@ class TableDetailViewModel(
             }
 
             if (isTableOnline() && remoteRepository != null) {
+                val resolvedTableId = repository.resolveServerId(buyIn.tableId)
+                val resolvedBuyInId = repository.resolveServerId(buyIn.id)
                 val result = remoteRepository.updateBuyIn(
-                    tableId = buyIn.tableId,
-                    buyInId = buyIn.id,
+                    tableId = resolvedTableId,
+                    buyInId = resolvedBuyInId,
                     amount = buyIn.amount,
                     note = buyIn.note
                 )
@@ -738,6 +871,10 @@ class TableDetailViewModel(
     fun deleteBuyIn(buyIn: BuyIn) {
         viewModelScope.launch {
             repository.deleteBuyIn(buyIn)
+            val pendingCreate = repository.findPendingOutboxByTargetId(buyIn.id, setOf("BUY_IN", "ADD_BUYIN"))
+            if (pendingCreate != null) {
+                repository.removeOutboxOperation(pendingCreate.id)
+            }
             loadTableData()
         }
     }
@@ -747,6 +884,17 @@ class TableDetailViewModel(
             repository.updateExitRecord(exitRecord)
             loadTableData()
 
+            // If this exit was created offline and is still PENDING in outbox, mutate its payload in-place
+            val pendingCreate = repository.findPendingOutboxByTargetId(exitRecord.id, setOf("EXIT", "ADD_EXIT"))
+            if (pendingCreate != null) {
+                val existingPayload = org.json.JSONObject(pendingCreate.payloadJson).apply {
+                    put("amount", exitRecord.amount)
+                    put("note", exitRecord.note ?: "")
+                }
+                repository.updateOutboxOperation(pendingCreate.copy(payloadJson = existingPayload.toString()))
+                return@launch
+            }
+
             val payload = org.json.JSONObject().apply {
                 put("tableId", exitRecord.tableId)
                 put("exitId", exitRecord.id)
@@ -755,9 +903,11 @@ class TableDetailViewModel(
             }
 
             if (isTableOnline() && remoteRepository != null) {
+                val resolvedTableId = repository.resolveServerId(exitRecord.tableId)
+                val resolvedExitId = repository.resolveServerId(exitRecord.id)
                 val result = remoteRepository.updateExit(
-                    tableId = exitRecord.tableId,
-                    exitId = exitRecord.id,
+                    tableId = resolvedTableId,
+                    exitId = resolvedExitId,
                     amount = exitRecord.amount,
                     note = exitRecord.note
                 )
@@ -774,6 +924,10 @@ class TableDetailViewModel(
     fun deleteExitRecord(exitRecord: ExitRecord, playerId: String) {
         viewModelScope.launch {
             repository.deleteExitRecord(exitRecord)
+            val pendingCreate = repository.findPendingOutboxByTargetId(exitRecord.id, setOf("EXIT", "ADD_EXIT"))
+            if (pendingCreate != null) {
+                repository.removeOutboxOperation(pendingCreate.id)
+            }
             // Check if player has any remaining exit records
             val exitCount = repository.getExitCountByPlayer(playerId)
             if (exitCount == 0) {

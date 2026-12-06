@@ -30,6 +30,22 @@ object ApiClient {
     private var appContext: Context? = null
 
     /**
+     * Active X-Idempotency-Key attached to outbound mutation requests during FIFO outbox flush.
+     */
+    @Volatile
+    private var activeIdempotencyKey: String? = null
+
+    suspend fun <T> withIdempotencyKey(opId: String, block: suspend () -> T): T {
+        val prev = activeIdempotencyKey
+        activeIdempotencyKey = opId
+        return try {
+            block()
+        } finally {
+            activeIdempotencyKey = prev
+        }
+    }
+
+    /**
      * Initialize ApiClient with Application context on startup.
      */
     fun initialize(context: Context) {
@@ -64,15 +80,16 @@ object ApiClient {
         val authInterceptor = Interceptor { chain ->
             val originalRequest = chain.request()
             val token = tokenManager?.getToken()
+            val idempKey = activeIdempotencyKey
 
-            val newRequest = if (!token.isNullOrBlank()) {
-                originalRequest.newBuilder()
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            } else {
-                originalRequest
+            val builder = originalRequest.newBuilder()
+            if (!token.isNullOrBlank()) {
+                builder.header("Authorization", "Bearer $token")
             }
-            chain.proceed(newRequest)
+            if (!idempKey.isNullOrBlank() && originalRequest.method != "GET") {
+                builder.header("X-Idempotency-Key", idempKey)
+            }
+            chain.proceed(builder.build())
         }
 
         return OkHttpClient.Builder()

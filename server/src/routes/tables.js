@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require('crypto');
 const { run, get, all } = require('../database/db');
 const { authenticateToken } = require('../middleware/auth');
+const { idempotencyGuard } = require('../middleware/idempotency');
 const { generateInviteCode } = require('../utils/helpers');
 const { emitToTable, emitToGroup } = require('../socket');
 const { sendNotification } = require('../services/notifications');
@@ -42,7 +43,7 @@ async function generateUniqueTableCode() {
  * POST /api/tables/quick
  * Create a Quick Table (group_id is NULL, code is NULL until published)
  */
-router.post('/quick', authenticateToken, async (req, res) => {
+router.post('/quick', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const { name, chipValue, entryFee } = req.body;
         const userId = req.user.id;
@@ -359,15 +360,15 @@ const handleCreateTable = async (req, res) => {
     }
 };
 
-router.post('/create', authenticateToken, handleCreateTable);
-router.post('/', authenticateToken, handleCreateTable);
+router.post('/create', authenticateToken, idempotencyGuard, handleCreateTable);
+router.post('/', authenticateToken, idempotencyGuard, handleCreateTable);
 
 /**
  * DELETE /api/tables/:tableId/players/:playerId
  * Delete player: only table creator / group owner / SUPER_ADMIN AND only if player has ZERO buy-ins;
  * else 400 "This player has buy-ins and cannot be deleted"
  */
-router.delete('/:tableId/players/:playerId', authenticateToken, async (req, res) => {
+router.delete('/:tableId/players/:playerId', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const { tableId, playerId } = req.params;
 
@@ -422,7 +423,7 @@ router.delete('/:tableId/players/:playerId', authenticateToken, async (req, res)
  * POST /api/tables/:id/players
  * Table creator or group owner manually adds player to table
  */
-router.post('/:id/players', authenticateToken, async (req, res) => {
+router.post('/:id/players', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const tableId = req.params.id;
         const { name, playerName, player_name, userId, user_id } = req.body;
@@ -747,11 +748,11 @@ const handleUpdateBuyIn = async (req, res) => {
     }
 };
 
-router.post('/:id/buy-ins', authenticateToken, handleRecordBuyIn);
-router.post('/:id/buyins', authenticateToken, handleRecordBuyIn);
-router.post('/:id/buy-in-direct', authenticateToken, handleRecordBuyIn);
-router.put('/:id/buy-ins/:buyInId', authenticateToken, handleUpdateBuyIn);
-router.put('/:id/buyins/:buyInId', authenticateToken, handleUpdateBuyIn);
+router.post('/:id/buy-ins', authenticateToken, idempotencyGuard, handleRecordBuyIn);
+router.post('/:id/buyins', authenticateToken, idempotencyGuard, handleRecordBuyIn);
+router.post('/:id/buy-in-direct', authenticateToken, idempotencyGuard, handleRecordBuyIn);
+router.put('/:id/buy-ins/:buyInId', authenticateToken, idempotencyGuard, handleUpdateBuyIn);
+router.put('/:id/buyins/:buyInId', authenticateToken, idempotencyGuard, handleUpdateBuyIn);
 
 /**
  * POST /api/tables/:id/exits
@@ -960,15 +961,15 @@ const handleUpdateExit = async (req, res) => {
     }
 };
 
-router.post('/:id/exits', authenticateToken, handleRecordExit);
-router.post('/:id/exit-direct', authenticateToken, handleRecordExit);
-router.put('/:id/exits/:exitId', authenticateToken, handleUpdateExit);
+router.post('/:id/exits', authenticateToken, idempotencyGuard, handleRecordExit);
+router.post('/:id/exit-direct', authenticateToken, idempotencyGuard, handleRecordExit);
+router.put('/:id/exits/:exitId', authenticateToken, idempotencyGuard, handleUpdateExit);
 
 /**
  * POST /api/tables/:id/close
  * Closes an active table
  */
-router.post('/:id/close', authenticateToken, async (req, res) => {
+router.post('/:id/close', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const tableId = req.params.id;
         const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);

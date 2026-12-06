@@ -296,3 +296,15 @@ CREATE TABLE IF NOT EXISTS password_reset_requests (
 CREATE INDEX IF NOT EXISTS idx_password_resets_user_status ON password_reset_requests(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_password_resets_code ON password_reset_requests(reset_code);
 CREATE INDEX IF NOT EXISTS idx_password_resets_created ON password_reset_requests(created_at);
+
+-- 19. Processed Client Operations (Idempotency Deduplication)
+CREATE TABLE IF NOT EXISTS processed_client_ops (
+    op_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_processed_ops_created_at ON processed_client_ops(created_at);

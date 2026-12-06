@@ -466,6 +466,8 @@ fun HomeScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
+                    com.bankpoker.app.ui.components.OfflineSyncBanner()
+
                     // =======================================================
                     // SMART CODE INPUT CARD (Paste-Aware Auto-Detect)
                     // =======================================================

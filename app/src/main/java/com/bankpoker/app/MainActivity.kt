@@ -37,6 +37,9 @@ class MainActivity : ComponentActivity() {
         com.bankpoker.app.data.remote.ApiClient.initialize(this)
         Log.d("MainActivity", "ApiClient initialized")
 
+        // Initialize connectivity monitor & automatic FIFO outbox sync
+        com.bankpoker.app.data.sync.NetworkMonitor.initialize(this, database)
+
         // Trigger safe FCM token synchronization
         com.bankpoker.app.service.BankPokerMessagingService.syncCurrentToken(this)
 
@@ -68,6 +71,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        com.bankpoker.app.data.sync.NetworkMonitor.triggerSync()
     }
 
     override fun onDestroy() {

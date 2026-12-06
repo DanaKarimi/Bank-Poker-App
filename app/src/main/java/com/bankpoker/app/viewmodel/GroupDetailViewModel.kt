@@ -285,6 +285,12 @@ class GroupDetailViewModel(
             fetchAdminOverview()
         }
 
+        viewModelScope.launch {
+            com.bankpoker.app.data.sync.NetworkMonitor.syncCompleted.collect {
+                scheduleGroupRefresh(delayMs = 200L)
+            }
+        }
+
         if (socketManager != null) {
             viewModelScope.launch {
                 socketManager.events.collect { event ->
@@ -355,6 +361,10 @@ class GroupDetailViewModel(
         if (remoteRepository == null) return
         if (inFlightTablesJob?.isActive == true) return
         inFlightTablesJob = viewModelScope.launch {
+            if (repository.getPendingOutboxCount() > 0) {
+                Log.d("GroupDetailVM", "Refresh barrier: skipping fetchServerTables while outbox has pending ops")
+                return@launch
+            }
             try {
                 val currentGroup = _group.value ?: repository.getGroupById(groupId)
                 val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
@@ -384,6 +394,10 @@ class GroupDetailViewModel(
         if (remoteRepository == null) return
         if (inFlightBalancesJob?.isActive == true) return
         inFlightBalancesJob = viewModelScope.launch {
+            if (repository.getPendingOutboxCount() > 0) {
+                Log.d("GroupDetailVM", "Refresh barrier: skipping fetchServerBalances while outbox has pending ops")
+                return@launch
+            }
             try {
                 val currentGroup = _group.value ?: repository.getGroupById(groupId)
                 val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
@@ -419,6 +433,7 @@ class GroupDetailViewModel(
         if (remoteRepository == null) return
         if (inFlightSettlementJob?.isActive == true) return
         inFlightSettlementJob = viewModelScope.launch {
+            if (repository.getPendingOutboxCount() > 0) return@launch
             try {
                 val currentGroup = _group.value ?: repository.getGroupById(groupId)
                 val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
@@ -461,9 +476,19 @@ class GroupDetailViewModel(
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
             if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
-                remoteRepository.recordPayment(serverGroupId, payerName, receiverName, amount)
-                syncSettlementToServer()
-                syncGroupStatsToServer()
+                val res = remoteRepository.recordPayment(serverGroupId, payerName, receiverName, amount)
+                if (res.isSuccess) {
+                    syncSettlementToServer()
+                    syncGroupStatsToServer()
+                } else {
+                    val payload = org.json.JSONObject().apply {
+                        put("groupId", serverGroupId)
+                        put("fromPlayer", payerName)
+                        put("toPlayer", receiverName)
+                        put("amount", amount)
+                    }
+                    repository.enqueueOutbox("ADD_PAYMENT", java.util.UUID.randomUUID().toString(), payload.toString())
+                }
             }
         }
     }
@@ -521,8 +546,29 @@ class GroupDetailViewModel(
                     fetchServerTables()
                     onSuccess?.invoke(table)
                 } else {
-                    val errorMsg = result.exceptionOrNull()?.message ?: "Failed to create online table on server."
-                    onError?.invoke(errorMsg)
+                    val errMsg = result.exceptionOrNull()?.message ?: ""
+                    if (com.bankpoker.app.data.sync.SyncOutboxManager.isPermanentClientError(errMsg)) {
+                        onError?.invoke(errMsg.ifBlank { "Failed to create online table on server." })
+                    } else {
+                        // Offline-first fallback: create table locally & enqueue CREATE_TABLE
+                        val localTable = repository.createTable(
+                            name = name.trim(),
+                            chipValue = chipValue,
+                            groupId = groupId,
+                            hasEntryFee = hasEntryFee,
+                            entryFee = entryFee
+                        )
+                        val payload = org.json.JSONObject().apply {
+                            put("groupId", serverGroupId)
+                            put("name", name.trim())
+                            if (chipValue != null) put("chipValue", chipValue)
+                            put("hasEntryFee", hasEntryFee)
+                            if (hasEntryFee && entryFee != null) put("entryFee", entryFee)
+                        }
+                        repository.enqueueOutbox("CREATE_TABLE", localTable.id, payload.toString())
+                        _serverTables.value = listOf(localTable.toGroupTableItem()) + _serverTables.value
+                        onSuccess?.invoke(localTable)
+                    }
                 }
             } else {
                 // Offline group: Direct local creation in Room
@@ -563,9 +609,19 @@ class GroupDetailViewModel(
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
             if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
-                remoteRepository.recordPayment(serverGroupId, fromPlayer, toPlayer, amount)
-                fetchServerSettlement()
-                syncGroupStatsToServer()
+                val res = remoteRepository.recordPayment(serverGroupId, fromPlayer, toPlayer, amount)
+                if (res.isSuccess) {
+                    fetchServerSettlement()
+                    syncGroupStatsToServer()
+                } else {
+                    val payload = org.json.JSONObject().apply {
+                        put("groupId", serverGroupId)
+                        put("fromPlayer", fromPlayer)
+                        put("toPlayer", toPlayer)
+                        put("amount", amount)
+                    }
+                    repository.enqueueOutbox("ADD_PAYMENT", java.util.UUID.randomUUID().toString(), payload.toString())
+                }
             }
         }
     }

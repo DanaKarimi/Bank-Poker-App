@@ -118,6 +118,44 @@ class PokerRepository(
         database?.outboxDao()?.updateOperation(record)
     }
 
+    fun getPendingOutboxCountFlow(): Flow<Int> {
+        return database?.outboxDao()?.getPendingCount() ?: kotlinx.coroutines.flow.flowOf(0)
+    }
+
+    suspend fun getPendingOutboxCount(): Int {
+        return database?.outboxDao()?.getPendingOperations()?.size ?: 0
+    }
+
+    suspend fun findPendingOutboxByTargetId(targetId: String, operationTypes: Set<String>): com.bankpoker.app.data.local.entity.OutboxRecord? {
+        return database?.outboxDao()?.getPendingOperations()?.firstOrNull {
+            it.targetId == targetId && operationTypes.contains(it.operationType)
+        }
+    }
+
+    suspend fun saveSyncIdMapping(localId: String, serverId: String, entityType: String) {
+        if (localId.isBlank() || serverId.isBlank() || localId == serverId) return
+        database?.syncIdMapDao()?.upsert(
+            com.bankpoker.app.data.local.entity.SyncIdMapEntity(
+                localId = localId,
+                serverId = serverId,
+                entityType = entityType
+            )
+        )
+    }
+
+    suspend fun resolveServerId(localOrServerId: String): String {
+        if (localOrServerId.isBlank()) return localOrServerId
+        return database?.syncIdMapDao()?.getServerId(localOrServerId) ?: localOrServerId
+    }
+
+    suspend fun cacheGroupMembers(groupId: String, members: List<com.bankpoker.app.data.local.entity.CachedGroupMember>) {
+        database?.cachedGroupMemberDao()?.replaceGroupMembers(groupId, members)
+    }
+
+    suspend fun getCachedGroupMembers(groupId: String): List<com.bankpoker.app.data.local.entity.CachedGroupMember> {
+        return database?.cachedGroupMemberDao()?.getMembersByGroupId(groupId) ?: emptyList()
+    }
+
 
     // Player operations
     fun getPlayersByTableId(tableId: String): Flow<List<Player>> = playerDao.getPlayersByTableId(tableId)
