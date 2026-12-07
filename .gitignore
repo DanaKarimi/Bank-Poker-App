@@ -37,14 +37,18 @@ Thumbs.db
 # Logs
 *.log
 
+# Local Docs & Scratch Scripts
+docs/
+import_legacy_backup.js
+
 # Server & Persistent Data
 server/node_modules/
 server/.env
 server/*.db
-server/*.sqlite
+server/*.sqlite*
 /data/
 *.db
-*.sqlite
+*.sqlite*
 *.db-wal
 *.db-shm
 *.db-journal

@@ -19,7 +19,14 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.bankpoker.app.data.remote.SocketManager
+import com.bankpoker.app.data.remote.dto.UserGroupSummaryDto
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
@@ -47,9 +54,50 @@ fun GroupsScreen(
     onGroupClick: (String) -> Unit,
     onCreateServerGroupClick: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val socketManager = remember { SocketManager.getInstance(context) }
+    var isRefreshing by remember { mutableStateOf(false) }
+
     var showCreateGroupSheet by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val groups by viewModel.groups.collectAsState(initial = emptyList())
+    val serverGroups by viewModel.serverGroups.collectAsState()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.loadServerGroups()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        socketManager.connect()
+        socketManager.events.collect { evt ->
+            when (evt.event) {
+                "buyin_recorded", "exit_recorded", "payment_created", "settlement_done", "group_updated" -> {
+                    viewModel.loadServerGroups()
+                }
+            }
+        }
+    }
+
+    fun doRefresh() {
+        coroutineScope.launch {
+            isRefreshing = true
+            try {
+                viewModel.loadServerGroups()
+            } finally {
+                isRefreshing = false
+            }
+        }
+    }
 
     val filteredGroups = remember(groups, searchQuery) {
         if (searchQuery.isBlank()) groups
@@ -105,98 +153,106 @@ fun GroupsScreen(
         ) {
             CasinoWatermarks()
 
-            Column(modifier = Modifier.fillMaxSize()) {
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = { doRefresh() },
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
 
-                if (groups.isNotEmpty()) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        placeholder = { Text("Search groups...", color = Cream.copy(alpha = 0.5f)) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Default.Search,
-                                contentDescription = "Search",
-                                tint = Gold
-                            )
-                        },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(
-                                        Icons.Default.Close,
-                                        contentDescription = "Clear",
-                                        tint = Gold
-                                    )
+                    if (groups.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            placeholder = { Text("Search groups...", color = Cream.copy(alpha = 0.5f)) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = "Search",
+                                    tint = Gold
+                                )
+                            },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Clear",
+                                            tint = Gold
+                                        )
+                                    }
                                 }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Gold,
-                            unfocusedBorderColor = Gold.copy(alpha = 0.4f),
-                            focusedTextColor = Cream,
-                            unfocusedTextColor = Cream,
-                            cursorColor = Gold,
-                            focusedContainerColor = FeltCard,
-                            unfocusedContainerColor = FeltCard
-                        )
-                    )
-                }
-
-                if (groups.isEmpty()) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        Text(
-                            text = "♠",
-                            fontSize = 96.sp,
-                            color = Gold.copy(alpha = 0.3f)
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = "NO GROUPS YET",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = Cream,
-                            letterSpacing = 3.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "Tap + to create a new group",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Cream.copy(alpha = 0.6f)
-                        )
-                    }
-                } else if (filteredGroups.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "No groups found",
-                            color = Cream.copy(alpha = 0.6f),
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                    }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(filteredGroups, key = { it.id }) { group ->
-                            GroupCard(
-                                group = group,
-                                onClick = { onGroupClick(group.id) }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Gold,
+                                unfocusedBorderColor = Gold.copy(alpha = 0.4f),
+                                focusedTextColor = Cream,
+                                unfocusedTextColor = Cream,
+                                cursorColor = Gold,
+                                focusedContainerColor = FeltCard,
+                                unfocusedContainerColor = FeltCard
                             )
+                        )
+                    }
+
+                    if (groups.isEmpty()) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Text(
+                                text = "♠",
+                                fontSize = 96.sp,
+                                color = Gold.copy(alpha = 0.3f)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "NO GROUPS YET",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = Cream,
+                                letterSpacing = 3.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Tap + to create a new group",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Cream.copy(alpha = 0.6f)
+                            )
+                        }
+                    } else if (filteredGroups.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "No groups found",
+                                color = Cream.copy(alpha = 0.6f),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(2),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(filteredGroups, key = { it.id }) { group ->
+                                val serverGroup = serverGroups[group.serverId ?: group.id] ?: serverGroups[group.id]
+                                GroupCard(
+                                    group = group,
+                                    serverGroup = serverGroup,
+                                    onClick = { onGroupClick(group.id) }
+                                )
+                            }
                         }
                     }
                 }
@@ -207,8 +263,8 @@ fun GroupsScreen(
     if (showCreateGroupSheet) {
         CreateGroupBottomSheet(
             onDismiss = { showCreateGroupSheet = false },
-            onCreate = { name, mode, onSuccess, onError ->
-                viewModel.createGroup(name, mode, onSuccess, onError)
+            onCreate = { name, onSuccess, onError ->
+                viewModel.createGroup(name, onSuccess, onError)
             }
         )
     }
@@ -217,17 +273,16 @@ fun GroupsScreen(
 @Composable
 fun GroupCard(
     group: PlayerGroup,
+    serverGroup: UserGroupSummaryDto? = null,
     onClick: () -> Unit
 ) {
-    val isOnline = group.mode == "ONLINE"
-
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .border(
                 width = 1.5.dp,
-                color = if (isOnline) Gold else Gold.copy(alpha = 0.75f),
+                color = Gold.copy(alpha = 0.75f),
                 shape = RoundedCornerShape(20.dp)
             )
             .animateContentSize(),
@@ -256,7 +311,7 @@ fun GroupCard(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (isOnline) "🌐" else "👥",
+                    text = "👥",
                     fontSize = 24.sp
                 )
             }
@@ -272,22 +327,24 @@ fun GroupCard(
                 maxLines = 2
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Surface(
-                color = if (isOnline) WinGreen.copy(alpha = 0.2f) else Gold.copy(alpha = 0.15f),
-                shape = RoundedCornerShape(6.dp),
-                border = BorderStroke(1.dp, if (isOnline) WinGreen.copy(alpha = 0.5f) else Gold.copy(alpha = 0.3f))
-            ) {
-                Text(
-                    text = if (isOnline) "ONLINE GROUP" else "OFFLINE GROUP",
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isOnline) WinGreen else Gold,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 9.sp,
-                    letterSpacing = 1.sp
-                )
+            if (!group.inviteCode.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                    color = FeltDark,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, Gold.copy(alpha = 0.35f))
+                ) {
+                    Text(
+                        text = group.inviteCode!!,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Gold,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 1.sp
+                    )
+                }
             }
         }
     }
@@ -297,12 +354,11 @@ fun GroupCard(
 @Composable
 fun CreateGroupBottomSheet(
     onDismiss: () -> Unit,
-    onCreate: (name: String, mode: String, onSuccess: (PlayerGroup) -> Unit, onError: (String) -> Unit) -> Unit
+    onCreate: (name: String, onSuccess: (PlayerGroup) -> Unit, onError: (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var groupName by remember { mutableStateOf("") }
-    var selectedMode by remember { mutableStateOf("OFFLINE") } // "OFFLINE" or "ONLINE"
     var isSubmitting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -370,7 +426,7 @@ fun CreateGroupBottomSheet(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (selectedMode == "ONLINE") "🌐" else "👥",
+                            text = "👥",
                             fontSize = 20.sp
                         )
                     }
@@ -382,13 +438,6 @@ fun CreateGroupBottomSheet(
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
                         maxLines = 1
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (selectedMode == "ONLINE") "ONLINE" else "OFFLINE",
-                        color = if (selectedMode == "ONLINE") WinGreen else Gold,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -419,94 +468,6 @@ fun CreateGroupBottomSheet(
                 )
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Online / Offline Mode Toggle directly in dialog
-            Text(
-                text = "GROUP TYPE",
-                style = MaterialTheme.typography.labelSmall,
-                color = Gold,
-                letterSpacing = 1.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(Alignment.Start)
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // OFFLINE Option
-                Card(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { selectedMode = "OFFLINE" }
-                        .border(
-                            width = if (selectedMode == "OFFLINE") 2.dp else 1.dp,
-                            color = if (selectedMode == "OFFLINE") Gold else Gold.copy(alpha = 0.25f),
-                            shape = RoundedCornerShape(12.dp)
-                        ),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (selectedMode == "OFFLINE") Color(0xFF041C0E) else FeltBackground
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "🎲 Offline (Local)",
-                            fontWeight = FontWeight.Bold,
-                            color = if (selectedMode == "OFFLINE") Gold else Cream.copy(alpha = 0.7f),
-                            fontSize = 12.sp
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Admin manages all tables",
-                            fontSize = 10.sp,
-                            color = Cream.copy(alpha = 0.5f),
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
-
-                // ONLINE Option
-                Card(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { selectedMode = "ONLINE" }
-                        .border(
-                            width = if (selectedMode == "ONLINE") 2.dp else 1.dp,
-                            color = if (selectedMode == "ONLINE") Gold else Gold.copy(alpha = 0.25f),
-                            shape = RoundedCornerShape(12.dp)
-                        ),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (selectedMode == "ONLINE") Color(0xFF041C0E) else FeltBackground
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "🌐 Online (Server Sync)",
-                            fontWeight = FontWeight.Bold,
-                            color = if (selectedMode == "ONLINE") Gold else Cream.copy(alpha = 0.7f),
-                            fontSize = 12.sp
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Live requests + invite code",
-                            fontSize = 10.sp,
-                            color = Cream.copy(alpha = 0.5f),
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
-            }
-
             if (error != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -532,10 +493,9 @@ fun CreateGroupBottomSheet(
 
                     onCreate(
                         trimmed,
-                        selectedMode,
                         { createdGroup ->
                             isSubmitting = false
-                            if (selectedMode == "ONLINE" && createdGroup.inviteCode != null) {
+                            if (createdGroup.inviteCode != null) {
                                 createdInviteCode = createdGroup.inviteCode
                                 createdGroupName = createdGroup.name
                                 showInviteDialog = true

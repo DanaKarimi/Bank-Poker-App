@@ -16,6 +16,8 @@ import com.bankpoker.app.data.local.dao.PokerTableDao
 import com.bankpoker.app.data.local.dao.SettlementRecordDao
 import com.bankpoker.app.data.local.dao.EntryFeeRecordDao
 import com.bankpoker.app.data.local.dao.OutboxDao
+import com.bankpoker.app.data.local.dao.SyncIdMapDao
+import com.bankpoker.app.data.local.dao.CachedGroupMemberDao
 import com.bankpoker.app.data.local.entity.BuyIn
 import com.bankpoker.app.data.local.entity.ExitRecord
 import com.bankpoker.app.data.local.entity.GroupBalance
@@ -26,10 +28,25 @@ import com.bankpoker.app.data.local.entity.PokerTable
 import com.bankpoker.app.data.local.entity.SettlementRecord
 import com.bankpoker.app.data.local.entity.EntryFeeRecord
 import com.bankpoker.app.data.local.entity.OutboxRecord
+import com.bankpoker.app.data.local.entity.SyncIdMapEntity
+import com.bankpoker.app.data.local.entity.CachedGroupMember
 
 @Database(
-    entities = [PokerTable::class, Player::class, BuyIn::class, ExitRecord::class, PlayerGroup::class, GroupBalance::class, Payment::class, SettlementRecord::class, EntryFeeRecord::class, OutboxRecord::class],
-    version = 7,
+    entities = [
+        PokerTable::class,
+        Player::class,
+        BuyIn::class,
+        ExitRecord::class,
+        PlayerGroup::class,
+        GroupBalance::class,
+        Payment::class,
+        SettlementRecord::class,
+        EntryFeeRecord::class,
+        OutboxRecord::class,
+        SyncIdMapEntity::class,
+        CachedGroupMember::class
+    ],
+    version = 9,
     exportSchema = false
 )
 abstract class BankPokerDatabase : RoomDatabase() {
@@ -43,6 +60,8 @@ abstract class BankPokerDatabase : RoomDatabase() {
     abstract fun settlementRecordDao(): SettlementRecordDao
     abstract fun entryFeeRecordDao(): EntryFeeRecordDao
     abstract fun outboxDao(): OutboxDao
+    abstract fun syncIdMapDao(): SyncIdMapDao
+    abstract fun cachedGroupMemberDao(): CachedGroupMemberDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -128,6 +147,53 @@ abstract class BankPokerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_poker_tables_groupId` ON `poker_tables` (`groupId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_poker_tables_status` ON `poker_tables` (`status`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_poker_tables_groupId_status` ON `poker_tables` (`groupId`, `status`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_players_tableId` ON `players` (`tableId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_players_userId` ON `players` (`userId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_players_tableId_status` ON `players` (`tableId`, `status`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_buy_ins_tableId` ON `buy_ins` (`tableId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_buy_ins_playerId` ON `buy_ins` (`playerId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_exit_records_tableId` ON `exit_records` (`tableId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_exit_records_playerId` ON `exit_records` (`playerId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_payments_groupId` ON `payments` (`groupId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_entry_fee_records_groupId` ON `entry_fee_records` (`groupId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_entry_fee_records_tableId` ON `entry_fee_records` (`tableId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_group_balances_groupId` ON `group_balances` (`groupId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_settlements_groupId` ON `settlements` (`groupId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_settlements_tableId` ON `settlements` (`tableId`)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_outbox_operations_status` ON `outbox_operations` (`status`)")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `sync_id_map` (" +
+                        "`localId` TEXT NOT NULL, " +
+                        "`serverId` TEXT NOT NULL, " +
+                        "`entityType` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`localId`))"
+                )
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `cached_group_members` (" +
+                        "`groupId` TEXT NOT NULL, " +
+                        "`userId` TEXT NOT NULL, " +
+                        "`username` TEXT NOT NULL, " +
+                        "`displayName` TEXT NOT NULL, " +
+                        "`avatarId` TEXT, " +
+                        "`role` TEXT NOT NULL, " +
+                        "`updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`groupId`, `userId`))"
+                )
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_cached_group_members_groupId` ON `cached_group_members` (`groupId`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: BankPokerDatabase? = null
 
@@ -137,7 +203,7 @@ abstract class BankPokerDatabase : RoomDatabase() {
                     context.applicationContext,
                     BankPokerDatabase::class.java,
                     "bank_poker_database"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
                 INSTANCE = instance
                 instance
             }

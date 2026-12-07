@@ -34,6 +34,10 @@ import com.bankpoker.app.data.remote.dto.AdminGroupDto
 import com.bankpoker.app.data.remote.dto.AdminTableDto
 import com.bankpoker.app.data.remote.dto.AdminTablePlayerDto
 import com.bankpoker.app.data.remote.dto.ActiveTableSummaryDto
+import com.bankpoker.app.data.remote.dto.TableDetailDto
+import com.bankpoker.app.data.remote.dto.RemoteEntryFeeDto
+import com.bankpoker.app.data.remote.dto.GroupEntryFeesResponse
+import com.bankpoker.app.data.remote.dto.UpdateEntryFeeRequest
 import com.bankpoker.app.data.remote.dto.UserGroupSummaryDto
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -46,7 +50,7 @@ import java.io.IOException
  */
 class RemoteRepository(
     private var apiService: ApiService,
-    private val tokenManager: TokenManager
+    val tokenManager: TokenManager
 ) {
     private val gson = Gson()
 
@@ -104,6 +108,341 @@ class RemoteRepository(
             }
         } catch (e: IOException) {
             Result.failure(Exception("Network error: Cannot connect to server."))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Request a password reset by username (notifies group admins + super admins)
+     */
+    suspend fun forgotPassword(username: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.forgotPassword(
+                com.bankpoker.app.data.remote.dto.ForgotPasswordRequest(username.trim())
+            )
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!.message ?: "Reset request submitted")
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to submit reset request (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error: Cannot connect to server."))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Complete password reset with 6-character admin code and save session immediately
+     */
+    suspend fun resetPasswordWithCode(
+        username: String,
+        resetCode: String,
+        newPassword: String
+    ): Result<LoginResponse> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.resetPasswordWithCode(
+                com.bankpoker.app.data.remote.dto.ResetPasswordWithCodeRequest(
+                    username = username.trim(),
+                    resetCode = resetCode.trim().uppercase(),
+                    newPassword = newPassword
+                )
+            )
+            if (response.isSuccessful && response.body() != null) {
+                val body = response.body()!!
+                body.token?.let { token ->
+                    tokenManager.saveToken(token)
+                    com.bankpoker.app.service.BankPokerMessagingService.syncCurrentToken(tokenManager.context)
+                }
+                body.user?.let { user ->
+                    tokenManager.saveUser(user)
+                }
+                Result.success(body)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to reset password (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error: Cannot connect to server."))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getGroupMembers(
+        groupId: String
+    ): Result<List<com.bankpoker.app.data.remote.dto.GroupMemberDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupMembers(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!.members)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed to load group members"))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeGroupMember(groupId: String, userId: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.removeGroupMember(groupId, userId, getAuthHeader())
+            if (response.isSuccessful) {
+                Result.success(response.body()?.message ?: "Member removed")
+            } else {
+                val raw = response.errorBody()?.string()
+                Result.failure(Exception(parseErrorMessage(raw) ?: "Cannot remove member"))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateGroupMemberRole(groupId: String, userId: String, role: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.updateGroupMemberRole(
+                groupId,
+                userId,
+                com.bankpoker.app.data.remote.dto.UpdateMemberRoleRequest(role),
+                getAuthHeader()
+            )
+            if (response.isSuccessful) {
+                Result.success(response.body()?.message ?: "Role updated")
+            } else {
+                Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed to update role"))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getGroupAdminOverview(
+        groupId: String
+    ): Result<com.bankpoker.app.data.remote.dto.GroupAdminOverviewResponse> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupAdminOverview(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Admin access required"))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getGroupAdminTable(
+        groupId: String,
+        tableId: String
+    ): Result<com.bankpoker.app.data.remote.dto.GroupAdminTableDetailResponse> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupAdminTable(groupId, tableId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed to load table"))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateGroupAdminTableStatus(
+        groupId: String,
+        tableId: String,
+        status: String? = null,
+        isDeleted: Boolean? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.updateGroupAdminTableStatus(
+                groupId,
+                tableId,
+                com.bankpoker.app.data.remote.dto.AdminTableStatusRequest(status, isDeleted),
+                getAuthHeader()
+            )
+            if (response.isSuccessful) Result.success(response.body()?.message ?: "Updated")
+            else Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addGroupAdminTablePlayer(groupId: String, tableId: String, name: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.addGroupAdminTablePlayer(
+                groupId,
+                tableId,
+                com.bankpoker.app.data.remote.dto.AdminTablePlayerRequest(name),
+                getAuthHeader()
+            )
+            if (response.isSuccessful) Result.success("Player added")
+            else Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteGroupAdminTablePlayer(groupId: String, tableId: String, playerId: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.deleteGroupAdminTablePlayer(groupId, tableId, playerId, getAuthHeader())
+            if (response.isSuccessful) Result.success("Player removed")
+            else Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateGroupAdminTableTx(
+        groupId: String,
+        tableId: String,
+        isBuyIn: Boolean,
+        txId: String,
+        amount: Long,
+        note: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val req = com.bankpoker.app.data.remote.dto.AdminTableTxRequest(amount = amount, note = note)
+            val response = if (isBuyIn) {
+                apiService.updateGroupAdminTableBuyIn(groupId, tableId, txId, req, getAuthHeader())
+            } else {
+                apiService.updateGroupAdminTableExit(groupId, tableId, txId, req, getAuthHeader())
+            }
+            if (response.isSuccessful) Result.success("Updated")
+            else Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteGroupAdminTableTx(
+        groupId: String,
+        tableId: String,
+        isBuyIn: Boolean,
+        txId: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val response = if (isBuyIn) {
+                apiService.deleteGroupAdminTableBuyIn(groupId, tableId, txId, getAuthHeader())
+            } else {
+                apiService.deleteGroupAdminTableExit(groupId, tableId, txId, getAuthHeader())
+            }
+            if (response.isSuccessful) Result.success("Deleted")
+            else Result.failure(Exception(parseErrorMessage(response.errorBody()?.string()) ?: "Failed"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetch chronological leaderboard & rank progression history for a group
+     */
+    suspend fun getGroupLeaderboard(
+        groupId: String
+    ): Result<com.bankpoker.app.data.remote.dto.LeaderboardResponse> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupLeaderboard(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to load leaderboard (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetch pending password reset requests for a group (Group Admin / Super Admin)
+     */
+    suspend fun getGroupPasswordResets(
+        groupId: String
+    ): Result<List<com.bankpoker.app.data.remote.dto.PasswordResetRequestDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupPasswordResets(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!.requests)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to load reset requests (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Group Admin / Super Admin: generate a 6-char reset code or set temporary password for a member
+     */
+    suspend fun resetGroupMemberPassword(
+        groupId: String,
+        userId: String,
+        newPassword: String? = null,
+        generateCode: Boolean = true
+    ): Result<com.bankpoker.app.data.remote.dto.AdminResetPasswordResponse> = withContext(Dispatchers.IO) {
+        try {
+            val request = com.bankpoker.app.data.remote.dto.AdminResetPasswordRequest(
+                newPassword = newPassword,
+                generateCode = if (newPassword.isNullOrBlank()) generateCode else false
+            )
+            val response = apiService.resetGroupMemberPassword(groupId, userId, request, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to reset member password (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Super Admin: generate a 6-char reset code or set temporary password for any user
+     */
+    suspend fun resetAdminUserPassword(
+        userId: String,
+        newPassword: String? = null,
+        generateCode: Boolean = true
+    ): Result<com.bankpoker.app.data.remote.dto.AdminResetPasswordResponse> = withContext(Dispatchers.IO) {
+        try {
+            val request = com.bankpoker.app.data.remote.dto.AdminResetPasswordRequest(
+                newPassword = newPassword,
+                generateCode = if (newPassword.isNullOrBlank()) generateCode else false
+            )
+            val response = apiService.resetAdminUserPassword(userId, request, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to reset user password (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -254,9 +593,9 @@ class RemoteRepository(
     /**
      * Create a new remote group on the server (Admin only)
      */
-    suspend fun createGroup(name: String, mode: String = "OFFLINE"): Result<CreateGroupResponse> = withContext(Dispatchers.IO) {
+    suspend fun createGroup(name: String): Result<CreateGroupResponse> = withContext(Dispatchers.IO) {
         try {
-            val request = CreateGroupRequest(name.trim(), mode)
+            val request = CreateGroupRequest(name.trim())
             val response = apiService.createGroup(request, getAuthHeader())
 
             if (response.isSuccessful && response.body() != null) {
@@ -554,6 +893,52 @@ class RemoteRepository(
     }
 
     /**
+     * Get table details by ID
+     */
+    suspend fun getTableDetail(tableId: String): Result<TableDetailDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getTableDetail(tableId, getAuthHeader())
+            if (response.isSuccessful && response.body()?.table != null) {
+                Result.success(response.body()!!.table!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to get table details (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error: Cannot connect to server."))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Add player to an online table by name
+     */
+    suspend fun addTablePlayer(tableId: String, name: String, userId: String? = null): Result<com.google.gson.JsonObject> = withContext(Dispatchers.IO) {
+        try {
+            val body = com.google.gson.JsonObject().apply {
+                addProperty("name", name.trim())
+                if (!userId.isNullOrBlank()) {
+                    addProperty("userId", userId)
+                }
+            }
+            val response = apiService.addTablePlayer(tableId, body, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to add player (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error, try again"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Direct Buy-In recorded by Admin (without player request)
      */
     suspend fun directBuyIn(
@@ -561,14 +946,17 @@ class RemoteRepository(
         playerId: String? = null,
         userId: String? = null,
         username: String? = null,
+        name: String? = null,
         amount: Long,
         note: String? = null
     ): Result<DirectBuyInResponse> = withContext(Dispatchers.IO) {
         try {
+            val targetName = (name ?: username)?.trim()
             val request = DirectBuyInRequest(
                 userId = userId,
                 playerId = playerId,
-                username = username,
+                username = targetName,
+                name = targetName,
                 amount = amount,
                 note = note
             )
@@ -597,14 +985,17 @@ class RemoteRepository(
         playerId: String? = null,
         userId: String? = null,
         username: String? = null,
+        name: String? = null,
         amount: Long,
         note: String? = null
     ): Result<DirectExitResponse> = withContext(Dispatchers.IO) {
         try {
+            val targetName = (name ?: username)?.trim()
             val request = DirectExitRequest(
                 userId = userId,
                 playerId = playerId,
-                username = username,
+                username = targetName,
+                name = targetName,
                 amount = amount,
                 note = note
             )
@@ -616,6 +1007,64 @@ class RemoteRepository(
                     ?: if (response.code() == 404) "Player not in this table"
                     else if (response.code() == 401 || response.code() == 403) "Session expired, please login"
                     else "Failed to record direct exit (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error, try again"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Update an exit record amount and note on server
+     */
+    suspend fun updateExit(
+        tableId: String,
+        exitId: String,
+        amount: Long,
+        note: String? = null
+    ): Result<MessageResponse> = withContext(Dispatchers.IO) {
+        try {
+            val request = com.bankpoker.app.data.remote.dto.UpdateTransactionRequest(
+                amount = amount,
+                note = note
+            )
+            val response = apiService.updateExit(tableId, exitId, request, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to update exit (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error, try again"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Update a buy-in record amount and note on server
+     */
+    suspend fun updateBuyIn(
+        tableId: String,
+        buyInId: String,
+        amount: Long,
+        note: String? = null
+    ): Result<MessageResponse> = withContext(Dispatchers.IO) {
+        try {
+            val request = com.bankpoker.app.data.remote.dto.UpdateTransactionRequest(
+                amount = amount,
+                note = note
+            )
+            val response = apiService.updateBuyIn(tableId, buyInId, request, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to update buy-in (HTTP ${response.code()})"
                 Result.failure(Exception(errorMsg))
             }
         } catch (e: IOException) {
@@ -692,6 +1141,152 @@ class RemoteRepository(
     }
 
     /**
+     * Fetch server-computed settlement plan for an online group
+     */
+    suspend fun getGroupSettlement(
+        groupId: String
+    ): Result<List<com.bankpoker.app.ui.screens.Settlement>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupSettlement(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                val body = response.body()!!
+                val settlementsArr = body.getAsJsonArray("settlement") ?: com.google.gson.JsonArray()
+                val list = mutableListOf<com.bankpoker.app.ui.screens.Settlement>()
+                settlementsArr.forEach { elem ->
+                    if (elem.isJsonObject) {
+                        val obj = elem.asJsonObject
+                        val id = if (obj.has("id") && !obj.get("id").isJsonNull) obj.get("id").asString else ""
+                        val fromPlayer = if (obj.has("debtorName") && !obj.get("debtorName").isJsonNull) obj.get("debtorName").asString
+                            else if (obj.has("payerName") && !obj.get("payerName").isJsonNull) obj.get("payerName").asString
+                            else if (obj.has("fromPlayer") && !obj.get("fromPlayer").isJsonNull) obj.get("fromPlayer").asString
+                            else ""
+                        val toPlayer = if (obj.has("creditorName") && !obj.get("creditorName").isJsonNull) obj.get("creditorName").asString
+                            else if (obj.has("receiverName") && !obj.get("receiverName").isJsonNull) obj.get("receiverName").asString
+                            else if (obj.has("toPlayer") && !obj.get("toPlayer").isJsonNull) obj.get("toPlayer").asString
+                            else ""
+                        val amount = if (obj.has("amount") && !obj.get("amount").isJsonNull) obj.get("amount").asLong else 0L
+                        val isPaid = if (obj.has("isPaid") && !obj.get("isPaid").isJsonNull) {
+                            try { obj.get("isPaid").asBoolean } catch (_: Exception) { false }
+                        } else if (obj.has("paid") && !obj.get("paid").isJsonNull) {
+                            try {
+                                val p = obj.get("paid")
+                                if (p.isJsonPrimitive && p.asJsonPrimitive.isBoolean) p.asBoolean
+                                else p.asInt == 1
+                            } catch (_: Exception) { false }
+                        } else false
+
+                        if (fromPlayer.isNotBlank() && toPlayer.isNotBlank() && amount > 0) {
+                            list.add(com.bankpoker.app.ui.screens.Settlement(
+                                fromPlayer = fromPlayer,
+                                toPlayer = toPlayer,
+                                amount = amount,
+                                id = id,
+                                isPaid = isPaid
+                            ))
+                        }
+                    }
+                }
+                Result.success(list)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to get settlement plan (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("SettlementSync", "FAILED getGroupSettlement: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Toggle paid status for a settlement record on the server
+     */
+    suspend fun toggleSettlementPaid(
+        groupId: String,
+        recordId: String,
+        paid: Boolean
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val req = JsonObject().apply {
+                addProperty("paid", paid)
+                addProperty("recordId", recordId)
+            }
+            val response = apiService.toggleSettlementPaid(groupId, recordId, req, getAuthHeader())
+            if (response.isSuccessful) {
+                Result.success(true)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to toggle settlement status (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("SettlementSync", "FAILED toggleSettlementPaid: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Request server to regenerate settlement plan
+     */
+    suspend fun regenerateSettlementPlan(
+        groupId: String
+    ): Result<List<com.bankpoker.app.ui.screens.Settlement>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.regenerateSettlement(groupId, getAuthHeader())
+            if (response.isSuccessful) {
+                getGroupSettlement(groupId)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to regenerate settlement plan (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("SettlementSync", "FAILED regenerateSettlementPlan: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetch all tables for a group from server (both ACTIVE and CLOSED)
+     */
+    suspend fun getGroupTables(groupId: String): Result<List<com.bankpoker.app.data.remote.dto.GroupTableItemDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupTables(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!.tables)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to fetch group tables (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error, try again"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetch server-computed balances for a group
+     */
+    suspend fun getGroupBalances(groupId: String): Result<List<com.bankpoker.app.data.remote.dto.ServerPlayerBalanceDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupBalances(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!.balances)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to fetch group balances (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: IOException) {
+            Result.failure(Exception("Network error, try again"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Sync group player balances snapshot to server for an online group
      */
     suspend fun syncGroupBalances(
@@ -751,6 +1346,76 @@ class RemoteRepository(
             } else {
                 val errorMsg = parseErrorMessage(response.errorBody()?.string())
                     ?: "Failed to record payment (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetch all payments for a group from server (excluding soft-deleted)
+     */
+    suspend fun getGroupPayments(
+        groupId: String
+    ): Result<List<com.bankpoker.app.data.remote.dto.GroupPaymentDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupPayments(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!.payments)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to fetch payments (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Update an existing payment on server
+     */
+    suspend fun updateGroupPayment(
+        groupId: String,
+        paymentId: String,
+        amount: Long,
+        fromPlayer: String? = null,
+        toPlayer: String? = null
+    ): Result<MessageResponse> = withContext(Dispatchers.IO) {
+        try {
+            val request = JsonObject().apply {
+                addProperty("amount", amount)
+                if (!fromPlayer.isNullOrBlank()) addProperty("fromPlayer", fromPlayer)
+                if (!toPlayer.isNullOrBlank()) addProperty("toPlayer", toPlayer)
+            }
+            val response = apiService.updateGroupPayment(groupId, paymentId, request, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to update payment (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Soft delete a payment on server
+     */
+    suspend fun deleteGroupPayment(
+        groupId: String,
+        paymentId: String
+    ): Result<MessageResponse> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.deleteGroupPayment(groupId, paymentId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to delete payment (HTTP ${response.code()})"
                 Result.failure(Exception(errorMsg))
             }
         } catch (e: Exception) {
@@ -835,6 +1500,69 @@ class RemoteRepository(
             }
         } catch (e: Exception) {
             android.util.Log.e("EntryFeeSync", "FAILED: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getGroupEntryFeesResponse(groupId: String): Result<GroupEntryFeesResponse> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.getGroupEntryFees(groupId, getAuthHeader())
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to fetch entry fees (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getGroupEntryFees(groupId: String): Result<List<RemoteEntryFeeDto>> = withContext(Dispatchers.IO) {
+        val res = getGroupEntryFeesResponse(groupId)
+        if (res.isSuccess) {
+            Result.success(res.getOrNull()?.entryFees ?: emptyList())
+        } else {
+            Result.failure(res.exceptionOrNull() ?: Exception("Failed to fetch entry fees"))
+        }
+    }
+
+    suspend fun updateEntryFeeRecord(
+        groupId: String,
+        feeId: String,
+        paid: Boolean,
+        amount: Long? = null
+    ): Result<RemoteEntryFeeDto> = withContext(Dispatchers.IO) {
+        try {
+            val request = UpdateEntryFeeRequest(paid = paid, amount = amount)
+            val response = apiService.updateEntryFeeRecord(groupId, feeId, request, getAuthHeader())
+            if (response.isSuccessful && response.body()?.entryFee != null) {
+                Result.success(response.body()!!.entryFee!!)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to update entry fee (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteEntryFeeRecord(
+        groupId: String,
+        feeId: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val response = apiService.deleteEntryFeeRecord(groupId, feeId, getAuthHeader())
+            if (response.isSuccessful) {
+                Result.success(true)
+            } else {
+                val errorMsg = parseErrorMessage(response.errorBody()?.string())
+                    ?: "Failed to delete entry fee (HTTP ${response.code()})"
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
             Result.failure(e)
         }
     }
@@ -1154,13 +1882,44 @@ class RemoteRepository(
         try {
             val response = apiService.getMyGroups(getAuthHeader())
             if (response.isSuccessful && response.body() != null) {
-                Result.success(response.body()!!.groups)
+                val groups = response.body()!!.groups
+                saveCachedUserGroups(groups)
+                Result.success(groups)
             } else {
-                val errorMsg = parseErrorMessage(response.errorBody()?.string()) ?: "Failed to get user groups"
-                Result.failure(Exception(errorMsg))
+                val cached = getCachedUserGroups()
+                if (cached.isNotEmpty()) {
+                    Result.success(cached.map { it.copy(isStale = true) })
+                } else {
+                    val errorMsg = parseErrorMessage(response.errorBody()?.string()) ?: "Failed to get user groups"
+                    Result.failure(Exception(errorMsg))
+                }
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            val cached = getCachedUserGroups()
+            if (cached.isNotEmpty()) {
+                Result.success(cached.map { it.copy(isStale = true) })
+            } else {
+                Result.failure(e)
+            }
+        }
+    }
+
+    private fun saveCachedUserGroups(groups: List<UserGroupSummaryDto>) {
+        try {
+            val prefs = tokenManager.context.getSharedPreferences("cached_groups_prefs", android.content.Context.MODE_PRIVATE)
+            val json = gson.toJson(groups)
+            prefs.edit().putString("cached_my_groups", json).putLong("cached_my_groups_time", System.currentTimeMillis()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun getCachedUserGroups(): List<UserGroupSummaryDto> {
+        return try {
+            val prefs = tokenManager.context.getSharedPreferences("cached_groups_prefs", android.content.Context.MODE_PRIVATE)
+            val json = prefs.getString("cached_my_groups", null) ?: return emptyList()
+            val type = object : com.google.gson.reflect.TypeToken<List<UserGroupSummaryDto>>() {}.type
+            gson.fromJson<List<UserGroupSummaryDto>>(json, type) ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 

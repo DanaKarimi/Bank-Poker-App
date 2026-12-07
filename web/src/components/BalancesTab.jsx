@@ -3,10 +3,11 @@ import { Users, DollarSign } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { UserBadge } from './AvatarSystem';
 
-const BalancesTab = ({ balances = [], loading = false }) => {
+const BalancesTab = ({ balances = [], groupBalances = null, loading = false }) => {
   const { user } = useAuth();
+  const effectiveList = groupBalances || balances || [];
 
-  if (loading && balances.length === 0) {
+  if (loading && effectiveList.length === 0) {
     return (
       <div className="p-8 bg-felt-card rounded-2xl text-center text-xs text-cream-text/50 border border-gold-accent/20">
         Loading player balances...
@@ -14,7 +15,7 @@ const BalancesTab = ({ balances = [], loading = false }) => {
     );
   }
 
-  if (!balances || balances.length === 0) {
+  if (!effectiveList || effectiveList.length === 0) {
     return (
       <div className="p-8 bg-felt-card rounded-2xl text-center text-xs text-cream-text/50 border border-gold-accent/20">
         No player balances recorded in this group yet.
@@ -22,8 +23,39 @@ const BalancesTab = ({ balances = [], loading = false }) => {
     );
   }
 
-  // Sort by balance (highest first)
-  const sortedBalances = [...balances].sort((a, b) => (b.balance ?? 0) - (a.balance ?? 0));
+  // Strict deduplication by player id (fallback: normalized name) using a Map
+  const sortedBalances = React.useMemo(() => {
+    if (!Array.isArray(effectiveList)) return [];
+    const idMap = new Map();
+    const nameMap = new Map();
+    const result = [];
+
+    effectiveList.forEach((item) => {
+      if (!item) return;
+      const playerId = item.playerId || item.player_id || item.id || item.userId || item.user_id;
+      const normalizedName = (item.playerName || item.username || item.name || '').trim().toLowerCase();
+
+      let existing = null;
+      if (playerId && idMap.has(String(playerId))) {
+        existing = idMap.get(String(playerId));
+      } else if (normalizedName && nameMap.has(normalizedName)) {
+        existing = nameMap.get(normalizedName);
+      }
+
+      if (existing) {
+        Object.assign(existing, item);
+        if (playerId) idMap.set(String(playerId), existing);
+        if (normalizedName) nameMap.set(normalizedName, existing);
+      } else {
+        const entry = { ...item };
+        result.push(entry);
+        if (playerId) idMap.set(String(playerId), entry);
+        if (normalizedName) nameMap.set(normalizedName, entry);
+      }
+    });
+
+    return result.sort((a, b) => (b.balance ?? 0) - (a.balance ?? 0));
+  }, [effectiveList]);
 
   return (
     <div className="space-y-3 animate-in fade-in duration-200">
@@ -69,8 +101,18 @@ const BalancesTab = ({ balances = [], loading = false }) => {
               } hover:border-gold-accent/80 rounded-2xl p-4 shadow-lg transition-all duration-150 flex items-center justify-between gap-3`}
             >
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-8 h-8 rounded-xl bg-felt-dark border border-gold-accent/30 flex items-center justify-center font-bold text-xs text-gold-accent shrink-0">
-                  #{idx + 1}
+                <div
+                  className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-black shrink-0 ${
+                    idx === 0
+                      ? 'bg-gold-accent text-black shadow'
+                      : idx === 1
+                      ? 'bg-[#c0c0c0] text-black shadow'
+                      : idx === 2
+                      ? 'bg-[#cd7f32] text-white shadow'
+                      : 'bg-felt-dark border border-gold-accent/40 text-gold-accent'
+                  }`}
+                >
+                  {idx === 0 ? '1st' : idx === 1 ? '2nd' : idx === 2 ? '3rd' : `#${idx + 1}`}
                 </div>
                 <UserBadge
                   displayName={item.name || item.username || 'Player'}

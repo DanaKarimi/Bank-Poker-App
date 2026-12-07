@@ -26,6 +26,19 @@ import com.bankpoker.app.data.remote.dto.ActivateRequest
 import com.bankpoker.app.data.remote.dto.UpdateProfileRequest
 import com.bankpoker.app.data.remote.dto.LookupResponse
 import com.bankpoker.app.data.remote.dto.UserDto
+import com.bankpoker.app.data.remote.dto.ForgotPasswordRequest
+import com.bankpoker.app.data.remote.dto.ResetPasswordWithCodeRequest
+import com.bankpoker.app.data.remote.dto.AdminResetPasswordRequest
+import com.bankpoker.app.data.remote.dto.AdminResetPasswordResponse
+import com.bankpoker.app.data.remote.dto.PasswordResetListResponse
+import com.bankpoker.app.data.remote.dto.LeaderboardResponse
+import com.bankpoker.app.data.remote.dto.GroupMembersResponse
+import com.bankpoker.app.data.remote.dto.GroupAdminOverviewResponse
+import com.bankpoker.app.data.remote.dto.GroupAdminTableDetailResponse
+import com.bankpoker.app.data.remote.dto.UpdateMemberRoleRequest
+import com.bankpoker.app.data.remote.dto.AdminTableStatusRequest
+import com.bankpoker.app.data.remote.dto.AdminTablePlayerRequest
+import com.bankpoker.app.data.remote.dto.AdminTableTxRequest
 
 /**
  * Retrofit API Service definition for communication with the Node.js backend.
@@ -46,6 +59,151 @@ interface ApiService {
         @Body request: ActivateRequest,
         @Header("Authorization") token: String
     ): Response<LoginResponse>
+
+    @POST("api/auth/forgot-password")
+    suspend fun forgotPassword(
+        @Body request: ForgotPasswordRequest
+    ): Response<MessageResponse>
+
+    @POST("api/auth/reset-password")
+    suspend fun resetPasswordWithCode(
+        @Body request: ResetPasswordWithCodeRequest
+    ): Response<LoginResponse>
+
+    @GET("api/groups/{groupId}/password-resets")
+    suspend fun getGroupPasswordResets(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<PasswordResetListResponse>
+
+    @GET("api/groups/{groupId}/leaderboard")
+    suspend fun getGroupLeaderboard(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<LeaderboardResponse>
+
+    @GET("api/groups/{groupId}/members")
+    suspend fun getGroupMembers(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<GroupMembersResponse>
+
+    @DELETE("api/groups/{groupId}/members/{userId}")
+    suspend fun removeGroupMember(
+        @Path("groupId") groupId: String,
+        @Path("userId") userId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @PUT("api/groups/{groupId}/members/{userId}/role")
+    suspend fun updateGroupMemberRole(
+        @Path("groupId") groupId: String,
+        @Path("userId") userId: String,
+        @Body request: UpdateMemberRoleRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @GET("api/groups/{groupId}/admin/overview")
+    suspend fun getGroupAdminOverview(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<GroupAdminOverviewResponse>
+
+    @GET("api/groups/{groupId}/admin/tables/{tableId}")
+    suspend fun getGroupAdminTable(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<GroupAdminTableDetailResponse>
+
+    @PUT("api/groups/{groupId}/admin/tables/{tableId}/status")
+    suspend fun updateGroupAdminTableStatus(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Body request: AdminTableStatusRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @POST("api/groups/{groupId}/admin/tables/{tableId}/players")
+    suspend fun addGroupAdminTablePlayer(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Body request: AdminTablePlayerRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @DELETE("api/groups/{groupId}/admin/tables/{tableId}/players/{playerId}")
+    suspend fun deleteGroupAdminTablePlayer(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Path("playerId") playerId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @POST("api/groups/{groupId}/admin/tables/{tableId}/buy-ins")
+    suspend fun addGroupAdminTableBuyIn(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Body request: AdminTableTxRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @PUT("api/groups/{groupId}/admin/tables/{tableId}/buy-ins/{buyInId}")
+    suspend fun updateGroupAdminTableBuyIn(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Path("buyInId") buyInId: String,
+        @Body request: AdminTableTxRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @DELETE("api/groups/{groupId}/admin/tables/{tableId}/buy-ins/{buyInId}")
+    suspend fun deleteGroupAdminTableBuyIn(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Path("buyInId") buyInId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @POST("api/groups/{groupId}/admin/tables/{tableId}/exits")
+    suspend fun addGroupAdminTableExit(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Body request: AdminTableTxRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @PUT("api/groups/{groupId}/admin/tables/{tableId}/exits/{exitId}")
+    suspend fun updateGroupAdminTableExit(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Path("exitId") exitId: String,
+        @Body request: AdminTableTxRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @DELETE("api/groups/{groupId}/admin/tables/{tableId}/exits/{exitId}")
+    suspend fun deleteGroupAdminTableExit(
+        @Path("groupId") groupId: String,
+        @Path("tableId") tableId: String,
+        @Path("exitId") exitId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<MessageResponse>
+
+    @POST("api/groups/{groupId}/members/{userId}/reset-password")
+    suspend fun resetGroupMemberPassword(
+        @Path("groupId") groupId: String,
+        @Path("userId") userId: String,
+        @Body request: AdminResetPasswordRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<AdminResetPasswordResponse>
+
+    @POST("api/admin/users/{userId}/reset-password")
+    suspend fun resetAdminUserPassword(
+        @Path("userId") userId: String,
+        @Body request: AdminResetPasswordRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<AdminResetPasswordResponse>
 
     @GET("api/auth/me")
     suspend fun getCurrentUser(
@@ -133,6 +291,13 @@ interface ApiService {
         @Header("Authorization") token: String = ""
     ): Response<com.bankpoker.app.data.remote.dto.TablePlayersResponse>
 
+    @POST("api/tables/{tableId}/players")
+    suspend fun addTablePlayer(
+        @Path("tableId") tableId: String,
+        @Body body: com.google.gson.JsonObject,
+        @Header("Authorization") token: String = ""
+    ): Response<com.google.gson.JsonObject>
+
     @GET("api/tables/{tableId}/buy-ins")
     suspend fun getTableBuyIns(
         @Path("tableId") tableId: String,
@@ -165,11 +330,33 @@ interface ApiService {
         @Header("Authorization") token: String = ""
     ): Response<com.bankpoker.app.data.remote.dto.DirectExitResponse>
 
+    @PUT("api/tables/{tableId}/exits/{exitId}")
+    suspend fun updateExit(
+        @Path("tableId") tableId: String,
+        @Path("exitId") exitId: String,
+        @Body request: com.bankpoker.app.data.remote.dto.UpdateTransactionRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
+
+    @PUT("api/tables/{tableId}/buy-ins/{buyInId}")
+    suspend fun updateBuyIn(
+        @Path("tableId") tableId: String,
+        @Path("buyInId") buyInId: String,
+        @Body request: com.bankpoker.app.data.remote.dto.UpdateTransactionRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
+
     @POST("api/tables/{tableId}/close")
     suspend fun closeTable(
         @Path("tableId") tableId: String,
         @Header("Authorization") token: String = ""
     ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
+
+    @GET("api/tables/{tableId}")
+    suspend fun getTableDetail(
+        @Path("tableId") tableId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.TableDetailResponse>
 
     @GET("api/tables/{tableId}/status")
     suspend fun getTableStatus(
@@ -184,6 +371,38 @@ interface ApiService {
         @Header("Authorization") token: String = ""
     ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
 
+    @GET("api/groups/{groupId}/settlement")
+    suspend fun getGroupSettlement(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.google.gson.JsonObject>
+
+    @POST("api/groups/{groupId}/settlement/regenerate")
+    suspend fun regenerateSettlement(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.google.gson.JsonObject>
+
+    @POST("api/groups/{groupId}/settlement/{recordId}/toggle-paid")
+    suspend fun toggleSettlementPaid(
+        @Path("groupId") groupId: String,
+        @Path("recordId") recordId: String,
+        @Body request: com.google.gson.JsonObject,
+        @Header("Authorization") token: String = ""
+    ): Response<com.google.gson.JsonObject>
+
+    @GET("api/groups/{groupId}/tables")
+    suspend fun getGroupTables(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.GroupTablesResponse>
+
+    @GET("api/groups/{groupId}/balances")
+    suspend fun getGroupBalances(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.GroupBalancesResponse>
+
     @POST("api/groups/{groupId}/sync-balances")
     suspend fun syncGroupBalances(
         @Path("groupId") groupId: String,
@@ -195,6 +414,27 @@ interface ApiService {
     suspend fun recordGroupPayment(
         @Path("groupId") groupId: String,
         @Body request: com.google.gson.JsonObject,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
+
+    @GET("api/groups/{groupId}/payments")
+    suspend fun getGroupPayments(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.GroupPaymentsResponse>
+
+    @PUT("api/groups/{groupId}/payments/{paymentId}")
+    suspend fun updateGroupPayment(
+        @Path("groupId") groupId: String,
+        @Path("paymentId") paymentId: String,
+        @Body request: com.google.gson.JsonObject,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
+
+    @DELETE("api/groups/{groupId}/payments/{paymentId}")
+    suspend fun deleteGroupPayment(
+        @Path("groupId") groupId: String,
+        @Path("paymentId") paymentId: String,
         @Header("Authorization") token: String = ""
     ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
 
@@ -215,6 +455,27 @@ interface ApiService {
     suspend fun syncEntryFee(
         @Path("tableId") tableId: String,
         @Body request: com.google.gson.JsonObject,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
+
+    @GET("api/groups/{groupId}/entry-fees")
+    suspend fun getGroupEntryFees(
+        @Path("groupId") groupId: String,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.GroupEntryFeesResponse>
+
+    @PUT("api/groups/{groupId}/entry-fees/{feeId}")
+    suspend fun updateEntryFeeRecord(
+        @Path("groupId") groupId: String,
+        @Path("feeId") feeId: String,
+        @Body request: com.bankpoker.app.data.remote.dto.UpdateEntryFeeRequest,
+        @Header("Authorization") token: String = ""
+    ): Response<com.bankpoker.app.data.remote.dto.UpdateEntryFeeResponse>
+
+    @DELETE("api/groups/{groupId}/entry-fees/{feeId}")
+    suspend fun deleteEntryFeeRecord(
+        @Path("groupId") groupId: String,
+        @Path("feeId") feeId: String,
         @Header("Authorization") token: String = ""
     ): Response<com.bankpoker.app.data.remote.dto.MessageResponse>
 

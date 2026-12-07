@@ -1,10 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const { run, get, all } = require('../database/db');
-const { authenticateToken, requireAdmin } = require('../middleware/auth');
+const { authenticateToken, requireAdmin, requireSuperAdmin } = require('../middleware/auth');
+const { idempotencyGuard } = require('../middleware/idempotency');
 const { generateInviteCode } = require('../utils/helpers');
-const { emitToGroup } = require('../socket');
+const { emitToGroup, emitToTable } = require('../socket');
 const { sendNotification } = require('../services/notifications');
 
 /**
@@ -12,16 +14,15 @@ const { sendNotification } = require('../services/notifications');
  * (Requires Auth)
  * Create a new group with a unique 6-character invite code (creator = group ADMIN)
  */
-router.post('/create', authenticateToken, async (req, res) => {
+const handleCreateGroup = async (req, res) => {
     try {
-        const { name, mode } = req.body;
+        const { name } = req.body;
 
         if (!name || !name.trim()) {
             return res.status(400).json({ error: 'Group name is required' });
         }
 
         const trimmedName = name.trim();
-        const groupMode = (mode && typeof mode === 'string' && mode.trim().toUpperCase() === 'ONLINE') ? 'ONLINE' : 'ONLINE';
         const groupId = crypto.randomUUID();
         const now = Date.now();
         const ownerUserId = req.user.id;
@@ -39,8 +40,8 @@ router.post('/create', authenticateToken, async (req, res) => {
         // Insert into groups table
         await run(
             `INSERT INTO groups (id, owner_user_id, name, invite_code, mode, created_by, created_at, server_id, updated_at, is_synced, is_deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
-            [groupId, ownerUserId, trimmedName, inviteCode, groupMode, ownerUserId, now, groupId, now]
+             VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?, ?, 1, 0)`,
+            [groupId, ownerUserId, trimmedName, inviteCode, ownerUserId, now, groupId, now]
         );
 
         // Add creator to group_members with role = 'ADMIN'
@@ -54,13 +55,11 @@ router.post('/create', authenticateToken, async (req, res) => {
             message: 'Group created successfully',
             groupId,
             inviteCode,
-            mode: groupMode,
             group: {
                 id: groupId,
                 name: trimmedName,
                 invite_code: inviteCode,
                 owner_user_id: ownerUserId,
-                mode: groupMode,
                 created_at: now,
                 updated_at: now
             }
@@ -69,7 +68,10 @@ router.post('/create', authenticateToken, async (req, res) => {
         console.error('Error creating group:', error);
         return res.status(500).json({ error: 'Internal server error while creating group' });
     }
-});
+};
+
+router.post('/create', authenticateToken, handleCreateGroup);
+router.post('/', authenticateToken, handleCreateGroup);
 
 /**
  * POST /api/groups/import and POST /api/groups/publish
@@ -514,33 +516,65 @@ router.post('/:id/invite-code', authenticateToken, requireAdmin, async (req, res
 
 /**
  * GET /api/groups/:id/members
- * (Requires Auth + role='ADMIN')
- * Return list of users who joined this group
+ * Accessible to group members, group admins, and super admins.
+ * Returns active (non-removed) group members with canonical displayName, @username, avatarId, role, joinedAt.
  */
-router.get('/:id/members', authenticateToken, requireAdmin, async (req, res) => {
+router.get('/:id/members', authenticateToken, async (req, res) => {
     try {
         const groupId = req.params.id;
-
         const group = await get(
-            'SELECT * FROM groups WHERE id = ? AND is_deleted = 0',
-            [groupId]
+            'SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0',
+            [groupId, groupId]
         );
-
         if (!group) {
             return res.status(404).json({ error: 'Group not found' });
         }
 
-        const members = await all(
-            `SELECT u.id as user_id, u.username, u.role, gm.joined_at
+        const actualGroupId = group.id;
+        const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
+        const isOwner = group.owner_user_id === req.user.id || group.created_by === req.user.id;
+        const callerMember = await get(
+            'SELECT * FROM group_members WHERE user_id = ? AND group_id = ? AND COALESCE(is_deleted, 0) = 0',
+            [req.user.id, actualGroupId]
+        );
+        if (!isSuperAdmin && !isOwner && !callerMember) {
+            return res.status(403).json({ error: 'Not a member of this group' });
+        }
+
+        const rows = await all(
+            `SELECT u.id AS user_id, u.username, u.display_name, u.avatar_id, u.role AS global_role,
+                    gm.role AS group_role, gm.joined_at
              FROM group_members gm
              INNER JOIN users u ON gm.user_id = u.id
-             WHERE gm.group_id = ?
-             ORDER BY gm.joined_at ASC`,
-            [groupId]
+             WHERE gm.group_id = ? AND COALESCE(gm.is_deleted, 0) = 0`,
+            [actualGroupId]
         );
 
+        const members = rows
+            .map(r => {
+                const displayName = (r.display_name && r.display_name.trim()) || r.username || 'Player';
+                const memberIsOwner = group.owner_user_id === r.user_id || group.created_by === r.user_id;
+                const effectiveRole = memberIsOwner
+                    ? 'ADMIN'
+                    : (r.group_role === 'ADMIN' || r.group_role === 'SUPER_ADMIN' ? 'ADMIN' : 'MEMBER');
+                return {
+                    userId: r.user_id,
+                    user_id: r.user_id,
+                    username: r.username,
+                    displayName,
+                    display_name: displayName,
+                    avatarId: r.avatar_id || null,
+                    avatar_id: r.avatar_id || null,
+                    role: effectiveRole,
+                    isOwner: memberIsOwner,
+                    joinedAt: r.joined_at,
+                    joined_at: r.joined_at
+                };
+            })
+            .sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: 'base' }));
+
         return res.status(200).json({
-            groupId: group.id,
+            groupId: actualGroupId,
             groupName: group.name,
             members
         });
@@ -582,7 +616,7 @@ router.get('/by-invite/:code', authenticateToken, async (req, res) => {
         return res.status(200).json({
             groupId: group.id,
             name: group.name,
-            mode: group.mode || 'OFFLINE',
+            mode: group.mode || 'ONLINE',
             hasUnclaimedPlayers,
             userHasPlayer,
             claimedPlayerName: claimedPlayer ? claimedPlayer.name : null
@@ -631,7 +665,7 @@ router.post('/join', authenticateToken, async (req, res) => {
                     id: group.id,
                     name: group.name,
                     invite_code: group.invite_code,
-                    mode: group.mode || 'OFFLINE',
+                    mode: group.mode || 'ONLINE',
                     joined_at: existingMembership.joined_at
                 }
             });
@@ -649,7 +683,7 @@ router.post('/join', authenticateToken, async (req, res) => {
                 id: group.id,
                 name: group.name,
                 invite_code: group.invite_code,
-                mode: group.mode || 'OFFLINE',
+                mode: group.mode || 'ONLINE',
                 joined_at: joinedAt
             }
         });
@@ -851,15 +885,7 @@ router.get('/:id/my-stats', authenticateToken, async (req, res) => {
         const netGameBalance = totalExits - totalBuyIns;
         let currentBalance = netGameBalance + paymentsSent - paymentsReceived;
 
-        // Check if there is a direct snapshot in synced_balances
-        const syncedUserBalance = await get(
-            `SELECT balance FROM synced_balances WHERE group_id = ? AND (user_id = ? OR username IN (${placeholders})) ORDER BY updated_at DESC LIMIT 1`,
-            [groupId, userId, ...nameList]
-        );
-        if (syncedUserBalance && syncedUserBalance.balance !== undefined && syncedUserBalance.balance !== null) {
-            currentBalance = Number(syncedUserBalance.balance);
-        }
-
+        // Server-calculated live balance
         const myBalance = currentBalance;
         const myBuyIns = totalBuyIns;
         const myExits = totalExits;
@@ -946,19 +972,95 @@ router.get('/:id/tables', authenticateToken, async (req, res) => {
             return res.status(404).json({ error: 'Group not found' });
         }
 
+        const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
+        const isOwner = group.owner_user_id === userId || group.created_by === userId;
+        const membership = await get('SELECT * FROM group_members WHERE user_id = ? AND (group_id = ? OR group_id = ?)', [userId, group.id, groupId]);
+        const isGroupAdmin = isSuperAdmin || isOwner || (membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN'));
+
+        // Current user identity names for matching seated player
+        const myNames = new Set();
+        if (req.user?.username) myNames.add(req.user.username.trim().toLowerCase());
+        if (req.user?.display_name) myNames.add(req.user.display_name.trim().toLowerCase());
+
+        if (userId) {
+            const userClaimedPlayers = await all(
+                `SELECT DISTINCT p.name FROM players p
+                 JOIN tables t ON p.table_id = t.id
+                 WHERE p.user_id = ? AND (t.group_id = ? OR t.group_id = ?) AND p.is_deleted = 0`,
+                [userId, group.id, groupId]
+            );
+            for (const row of userClaimedPlayers) {
+                if (row.name) myNames.add(row.name.trim().toLowerCase());
+            }
+        }
+
         const rawTables = await all(
             `SELECT t.*, 
-                (SELECT COUNT(*) FROM players p WHERE p.table_id = t.id AND p.is_deleted = 0 AND p.status = 'ACTIVE') as playerCount,
-                (SELECT p.entry_fee_paid FROM players p WHERE p.table_id = t.id AND p.user_id = ? AND p.is_deleted = 0 LIMIT 1) as myEntryFeePaid,
-                (SELECT p.id FROM players p WHERE p.table_id = t.id AND p.user_id = ? AND p.is_deleted = 0 LIMIT 1) as myPlayerId
+                (SELECT COUNT(*) FROM players p WHERE p.table_id = t.id AND p.is_deleted = 0 AND p.status = 'ACTIVE') as playerCount
              FROM tables t
-             WHERE t.group_id = ? AND t.is_deleted = 0
+             WHERE (t.group_id = ? OR t.group_id = ?) AND t.is_deleted = 0
              ORDER BY t.created_at DESC`,
-            [userId, userId, group.id]
+            [group.id, groupId]
         );
+
+        // Fetch all active players for this group's tables
+        const allPlayers = await all(
+            `SELECT p.id, p.table_id, p.user_id, p.name, p.entry_fee_paid, p.status
+             FROM players p
+             JOIN tables t ON p.table_id = t.id
+             WHERE (t.group_id = ? OR t.group_id = ?) AND p.is_deleted = 0`,
+            [group.id, groupId]
+        );
+
+        // Fetch all active entry fee records for this group
+        const allFeeRecords = await all(
+            `SELECT id, table_id, player_name, paid, amount
+             FROM entry_fee_records
+             WHERE (group_id = ? OR group_id = ?) AND is_deleted = 0`,
+            [group.id, groupId]
+        );
+
+        const playersByTable = new Map();
+        for (const p of allPlayers) {
+            if (!playersByTable.has(p.table_id)) playersByTable.set(p.table_id, []);
+            playersByTable.get(p.table_id).push(p);
+        }
+
+        const feesByTable = new Map();
+        for (const f of allFeeRecords) {
+            if (!feesByTable.has(f.table_id)) feesByTable.set(f.table_id, []);
+            feesByTable.get(f.table_id).push(f);
+        }
 
         const tables = rawTables.map(t => {
             const isClosed = t.status === 'CLOSED' || t.is_active === 0;
+            const hasFee = Boolean((t.has_entry_fee === 1 || t.has_entry_fee === true || (t.entry_fee && Number(t.entry_fee) > 0)));
+            const tablePlayers = playersByTable.get(t.id) || [];
+            const tableFees = feesByTable.get(t.id) || [];
+
+            // Find current user's player row if any
+            let myPlayer = null;
+            if (userId) {
+                myPlayer = tablePlayers.find(p => p.user_id === userId) ||
+                           tablePlayers.find(p => myNames.has((p.name || '').trim().toLowerCase()));
+            }
+
+            let myEntryFeePaid = null;
+            if (hasFee && myPlayer) {
+                const matchedFee = tableFees.find(f => (f.player_name || '').trim().toLowerCase() === (myPlayer.name || '').trim().toLowerCase());
+                myEntryFeePaid = Boolean(myPlayer.entry_fee_paid || (matchedFee && matchedFee.paid));
+            }
+
+            const seatedCount = tablePlayers.length;
+            const paidCount = hasFee
+                ? tablePlayers.filter(p => {
+                    const matchedFee = tableFees.find(f => (f.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
+                    return Boolean(p.entry_fee_paid || (matchedFee && matchedFee.paid));
+                }).length
+                : 0;
+
+            const isHostOrAdmin = Boolean(isGroupAdmin || (t.creator_user_id && t.creator_user_id === userId));
+
             return {
                 id: t.id,
                 groupId: t.group_id,
@@ -973,9 +1075,17 @@ router.get('/:id/tables', authenticateToken, async (req, res) => {
                 has_entry_fee: t.has_entry_fee,
                 entryFee: t.entry_fee,
                 entry_fee: t.entry_fee,
-                myEntryFeePaid: t.myEntryFeePaid != null ? Boolean(t.myEntryFeePaid) : null,
-                my_entry_fee_paid: t.myEntryFeePaid != null ? Number(t.myEntryFeePaid) : null,
-                hasJoinedTable: Boolean(t.myPlayerId),
+                myEntryFeePaid: myEntryFeePaid != null ? Boolean(myEntryFeePaid) : null,
+                my_entry_fee_paid: myEntryFeePaid != null ? (myEntryFeePaid ? 1 : 0) : null,
+                paidCount,
+                seatedCount,
+                entryFeePaidCount: paidCount,
+                entryFeeSeatedCount: seatedCount,
+                entry_fee_paid_count: paidCount,
+                entry_fee_seated_count: seatedCount,
+                hasJoinedTable: Boolean(myPlayer),
+                isHostOrAdmin,
+                canManage: isHostOrAdmin,
                 createdAt: t.created_at,
                 created_at: t.created_at,
                 closedAt: t.closed_at,
@@ -984,7 +1094,7 @@ router.get('/:id/tables', authenticateToken, async (req, res) => {
             };
         });
 
-        return res.status(200).json({ tables });
+        return res.status(200).json({ tables, canManage: Boolean(isGroupAdmin), isAdmin: Boolean(isGroupAdmin) });
     } catch (error) {
         console.error('Error fetching group tables:', error);
         return res.status(500).json({ error: 'Internal server error while fetching group tables' });
@@ -999,10 +1109,12 @@ router.get('/:id/tables', authenticateToken, async (req, res) => {
  * - Returns id, name, status, user_id, balance, totalBuyIns, totalExits, etc.
  * - Balances and history are aggregated across ALL rows of that identity.
  */
-async function getGroupUniquePlayers(groupId, currentUserId = null) {
+async function getGroupUniquePlayers(groupId, currentUserId = null, options = {}) {
+    const includeRemoved = Boolean(options.includeRemoved);
+
     const rawPlayers = await all(
         `SELECT p.id, p.table_id, p.user_id, p.name, p.status, p.created_at, p.entry_fee_paid,
-                u.username as user_username
+                u.username as user_username, u.display_name as user_display_name, u.avatar_id as user_avatar_id
          FROM players p
          JOIN tables t ON p.table_id = t.id
          LEFT JOIN users u ON p.user_id = u.id
@@ -1011,14 +1123,49 @@ async function getGroupUniquePlayers(groupId, currentUserId = null) {
         [groupId]
     );
 
-    // Build map of lower(trim(name)) -> user_id for players who have a claimed user_id
+    const memberRows = await all(
+        `SELECT gm.user_id, COALESCE(gm.is_deleted, 0) AS is_deleted,
+                u.username, u.display_name, u.avatar_id
+         FROM group_members gm
+         JOIN users u ON u.id = gm.user_id
+         WHERE gm.group_id = ?`,
+        [groupId]
+    );
+
+    const removedUserIds = new Set();
+    const userProfileMap = new Map();
     const nameToUserId = new Map();
+
+    for (const m of memberRows) {
+        if (m.is_deleted === 1) {
+            removedUserIds.add(String(m.user_id));
+        }
+        const canonicalDisplay = (m.display_name && m.display_name.trim()) || m.username || '';
+        userProfileMap.set(String(m.user_id), {
+            username: m.username || null,
+            displayName: canonicalDisplay,
+            avatarId: m.avatar_id || null
+        });
+        [m.username, m.display_name].forEach(n => {
+            const clean = (n || '').trim().toLowerCase();
+            if (clean && !nameToUserId.has(clean)) nameToUserId.set(clean, m.user_id);
+        });
+    }
+
     for (const p of rawPlayers) {
-        if (p.user_id && p.name) {
-            const clean = p.name.trim().toLowerCase();
-            if (!nameToUserId.has(clean)) {
-                nameToUserId.set(clean, p.user_id);
+        if (p.user_id) {
+            if (!userProfileMap.has(String(p.user_id))) {
+                const canonicalDisplay = (p.user_display_name && p.user_display_name.trim()) || p.user_username || (p.name || '').trim();
+                userProfileMap.set(String(p.user_id), {
+                    username: p.user_username || null,
+                    displayName: canonicalDisplay,
+                    avatarId: p.user_avatar_id || null
+                });
             }
+            [p.name, p.user_username, p.user_display_name].forEach(n => {
+                const clean = (n || '').trim().toLowerCase();
+                if (clean && !nameToUserId.has(clean)) nameToUserId.set(clean, p.user_id);
+            });
         }
     }
 
@@ -1130,6 +1277,16 @@ async function getGroupUniquePlayers(groupId, currentUserId = null) {
     for (const [, entry] of identityMap.entries()) {
         const { repRow, effectiveUserId, rows, playerIds, names } = entry;
 
+        if (!includeRemoved && effectiveUserId && removedUserIds.has(String(effectiveUserId))) {
+            continue;
+        }
+
+        const profile = effectiveUserId ? userProfileMap.get(String(effectiveUserId)) : null;
+        if (profile) {
+            if (profile.username) names.add(profile.username);
+            if (profile.displayName) names.add(profile.displayName);
+        }
+
         let totalBuyIns = 0;
         let totalExits = 0;
         for (const pid of playerIds) {
@@ -1153,14 +1310,22 @@ async function getGroupUniquePlayers(groupId, currentUserId = null) {
 
         const balance = (totalExits - totalBuyIns) + (paymentsSent - paymentsReceived);
         const isMe = Boolean(currentUserId && effectiveUserId && String(effectiveUserId) === String(currentUserId));
+        const canonicalName = (profile && profile.displayName) || (repRow.user_display_name && repRow.user_display_name.trim()) || repRow.user_username || repRow.name.trim();
+        const canonicalUsername = (profile && profile.username) || repRow.user_username || null;
+        const canonicalAvatarId = (profile && profile.avatarId) || repRow.user_avatar_id || null;
 
         uniquePlayers.push({
             id: repRow.id,
-            name: repRow.name.trim(),
+            name: canonicalName,
+            displayName: canonicalName,
+            display_name: canonicalName,
             status: repRow.status || 'ACTIVE',
             userId: effectiveUserId,
             user_id: effectiveUserId,
-            username: repRow.user_username || repRow.name.trim(),
+            username: canonicalUsername || canonicalName,
+            accountUsername: canonicalUsername,
+            avatarId: canonicalAvatarId,
+            avatar_id: canonicalAvatarId,
             isClaimed: Boolean(effectiveUserId),
             isMe: isMe,
             createdAt: repRow.created_at,
@@ -1182,12 +1347,18 @@ async function getGroupUniquePlayers(groupId, currentUserId = null) {
 /**
  * Helper to calculate all player balances in a group (deduplicated)
  */
-async function calculateGroupBalances(groupId, currentUserId = null) {
-    const players = await getGroupUniquePlayers(groupId, currentUserId);
+async function calculateGroupBalances(groupId, currentUserId = null, options = {}) {
+    const players = await getGroupUniquePlayers(groupId, currentUserId, options);
     return players.map(p => ({
+        id: p.id,
+        playerId: p.id,
         userId: p.userId,
-        username: p.name,
-        name: p.name,
+        username: p.displayName || p.name,
+        accountUsername: p.accountUsername || null,
+        displayName: p.displayName || p.name,
+        name: p.displayName || p.name,
+        avatarId: p.avatarId || null,
+        avatar_id: p.avatarId || null,
         totalBuyIns: p.totalBuyIns,
         totalExits: p.totalExits,
         paymentsSent: p.paymentsSent,
@@ -1210,31 +1381,6 @@ router.get('/:id/balances', authenticateToken, async (req, res) => {
         const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
         if (!group) {
             return res.status(404).json({ error: 'Group not found' });
-        }
-
-        const synced = await all(
-            'SELECT * FROM synced_balances WHERE group_id = ? ORDER BY balance DESC',
-            [group.id]
-        );
-
-        if (synced && synced.length > 0) {
-            // Deduplicate synced_balances by COALESCE(user_id, lower(trim(username)))
-            const syncedMap = new Map();
-            for (const s of synced) {
-                const nameKey = (s.username || '').trim().toLowerCase();
-                const key = s.user_id ? `user:${s.user_id}` : `name:${nameKey}`;
-                if (!syncedMap.has(key)) {
-                    syncedMap.set(key, {
-                        userId: s.user_id,
-                        username: (s.username || '').trim(),
-                        name: (s.username || '').trim(),
-                        balance: Number(s.balance) || 0,
-                        isMe: Boolean(userId && s.user_id && String(s.user_id) === String(userId))
-                    });
-                }
-            }
-            const balances = Array.from(syncedMap.values()).sort((a, b) => b.balance - a.balance);
-            return res.status(200).json({ balances });
         }
 
         const balances = await calculateGroupBalances(group.id, userId);
@@ -1297,70 +1443,243 @@ router.post('/:id/sync-balances', authenticateToken, async (req, res) => {
 });
 
 /**
- * GET /api/groups/:id/settlement-plan
- * (Requires Auth)
- * Return the settlement plan (who pays whom) synced from Android
+ * Minimal-transfers greedy max-max settlement algorithm
+ * with debt absorption / matching rule:
+ * - NEVER split a debt across multiple creditors while any single creditor can absorb it fully.
+ * - At most (n-1) transfers.
+ *
+ * @param {Array<{ name: string, balance?: number, net?: number }>} playerNets
+ * @returns {Array<{ payerName: string, receiverName: string, amount: number }>}
  */
-router.get('/:id/settlement-plan', authenticateToken, async (req, res) => {
+function computeSettlementPlan(playerNets) {
+    const debtors = [];
+    const creditors = [];
+
+    for (const p of playerNets) {
+        const net = Math.round(Number(p.net ?? p.balance) || 0);
+        const name = (p.name || p.username || p.playerName || '').trim();
+        if (!name) continue;
+        if (net < 0) {
+            debtors.push({ name, debt: -net });
+        } else if (net > 0) {
+            creditors.push({ name, credit: net });
+        }
+    }
+
+    const transfers = [];
+
+    while (debtors.length > 0 && creditors.length > 0) {
+        debtors.sort((a, b) => b.debt - a.debt);
+        creditors.sort((a, b) => b.credit - a.credit);
+
+        // 1. Check for exact match (debt == credit)
+        let matched = false;
+        for (let dIdx = 0; dIdx < debtors.length; dIdx++) {
+            const d = debtors[dIdx];
+            const cIdx = creditors.findIndex(c => c.credit === d.debt);
+            if (cIdx !== -1) {
+                const c = creditors[cIdx];
+                transfers.push({
+                    payerName: d.name,
+                    receiverName: c.name,
+                    amount: d.debt
+                });
+                debtors.splice(dIdx, 1);
+                creditors.splice(cIdx, 1);
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+
+        // 2. Rule: NEVER split a debt across multiple creditors while any single creditor can absorb it fully.
+        let absorbed = false;
+        for (let dIdx = 0; dIdx < debtors.length; dIdx++) {
+            const d = debtors[dIdx];
+            const cIdx = creditors.findIndex(c => c.credit >= d.debt);
+            if (cIdx !== -1) {
+                const c = creditors[cIdx];
+                transfers.push({
+                    payerName: d.name,
+                    receiverName: c.name,
+                    amount: d.debt
+                });
+                c.credit -= d.debt;
+                debtors.splice(dIdx, 1);
+                if (c.credit === 0) {
+                    creditors.splice(cIdx, 1);
+                }
+                absorbed = true;
+                break;
+            }
+        }
+        if (absorbed) continue;
+
+        // 3. Fallback to greedy max-max: largest debtor pays largest creditor min(debt, credit)
+        const d = debtors[0];
+        const c = creditors[0];
+        const amount = Math.min(d.debt, c.credit);
+
+        transfers.push({
+            payerName: d.name,
+            receiverName: c.name,
+            amount
+        });
+
+        d.debt -= amount;
+        c.credit -= amount;
+
+        if (d.debt === 0) debtors.splice(0, 1);
+        if (c.credit === 0) creditors.splice(0, 1);
+    }
+
+    return transfers;
+}
+
+function formatSettlementRecord(r) {
+    return {
+        id: r.id,
+        debtorName: r.payer_name,
+        creditorName: r.receiver_name,
+        payerName: r.payer_name,
+        fromPlayer: r.payer_name,
+        receiverName: r.receiver_name,
+        toPlayer: r.receiver_name,
+        amount: Number(r.amount) || 0,
+        initialAmount: Number(r.initial_amount || r.amount) || 0,
+        isPaid: Boolean(r.paid),
+        paid: Boolean(r.paid),
+        timestamp: r.timestamp
+    };
+}
+
+async function generateOrUpdateSettlementPlan(groupId, forceRegenerate = false) {
+    const group = await get('SELECT * FROM groups WHERE id = ? AND is_deleted = 0', [groupId]);
+    if (!group) {
+        throw new Error('Group not found');
+    }
+
+    const existingRecords = await all(
+        `SELECT * FROM settlement_records WHERE group_id = ? AND paid = 0 AND is_deleted = 0 ORDER BY timestamp ASC, id ASC`,
+        [groupId]
+    );
+
+    if (!forceRegenerate && existingRecords && existingRecords.length > 0) {
+        return existingRecords;
+    }
+
+    // Calculate balances
+    const balances = await calculateGroupBalances(groupId);
+    const plan = computeSettlementPlan(balances);
+
+    // If forceRegenerate: REPLACES old unpaid settlement_records
+    await run(
+        `DELETE FROM settlement_records WHERE group_id = ? AND paid = 0`,
+        [groupId]
+    );
+
+    // Fetch already paid settlement records to preserve paid status
+    const paidRecords = await all(
+        `SELECT payer_name, receiver_name, amount FROM settlement_records WHERE group_id = ? AND paid = 1 AND is_deleted = 0`,
+        [groupId]
+    );
+
+    const now = Date.now();
+    for (const t of plan) {
+        const isAlreadyPaid = paidRecords.some(pr =>
+            pr.payer_name?.toLowerCase().trim() === t.payerName?.toLowerCase().trim() &&
+            pr.receiver_name?.toLowerCase().trim() === t.receiverName?.toLowerCase().trim() &&
+            Number(pr.amount) === Number(t.amount)
+        );
+
+        if (!isAlreadyPaid) {
+            const id = crypto.randomUUID();
+            await run(
+                `INSERT INTO settlement_records (id, group_id, table_id, table_name, payer_name, receiver_name, amount, initial_amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                [id, groupId, groupId, 'Group Settlement', t.payerName, t.receiverName, t.amount, t.amount, now, id, now]
+            );
+        }
+    }
+
+    return all(
+        `SELECT * FROM settlement_records WHERE group_id = ? AND paid = 0 AND is_deleted = 0 ORDER BY timestamp ASC, id ASC`,
+        [groupId]
+    );
+}
+
+/**
+ * GET /api/groups/:id/settlement-plan and GET /api/groups/:id/settlement
+ * (Requires Auth)
+ * Return pending settlement plan (unpaid transfers only). Generates on demand if empty.
+ */
+const handleGetSettlementPlan = async (req, res) => {
     try {
         const groupId = req.params.id;
-
         const group = await get('SELECT * FROM groups WHERE id = ? AND is_deleted = 0', [groupId]);
         if (!group) {
-            console.error(`Group not found for settlement-plan GET: ${groupId}`);
             return res.status(404).json({ error: 'Group not found' });
         }
 
-        const records = await all(
-            `SELECT * FROM settlement_records WHERE group_id = ? AND is_deleted = 0 ORDER BY timestamp ASC, id ASC`,
-            [groupId]
-        );
-
-        const settlement = (records || []).map(r => ({
-            id: r.id,
-            debtorName: r.payer_name,
-            creditorName: r.receiver_name,
-            payerName: r.payer_name,
-            fromPlayer: r.payer_name,
-            receiverName: r.receiver_name,
-            toPlayer: r.receiver_name,
-            amount: Number(r.amount) || 0,
-            initialAmount: Number(r.initial_amount || r.amount) || 0,
-            isPaid: Boolean(r.paid),
-            paid: Boolean(r.paid),
-            timestamp: r.timestamp
-        }));
-
-        console.log("=== SETTLEMENT GET ===");
-        console.log("Group ID:", groupId);
-        console.log("Returning rows:", settlement.length);
-
+        const records = await generateOrUpdateSettlementPlan(groupId, false);
+        const unpaidRecords = (records || []).filter(r => Number(r.paid) === 0);
+        const settlement = unpaidRecords.map(formatSettlementRecord);
         return res.status(200).json({ settlement });
     } catch (error) {
         console.error('Error fetching settlement plan:', error);
         return res.status(500).json({ error: 'Internal server error while fetching settlement plan' });
     }
-});
+};
+
+router.get('/:id/settlement-plan', authenticateToken, handleGetSettlementPlan);
+router.get('/:id/settlement', authenticateToken, handleGetSettlementPlan);
+
+/**
+ * POST /api/groups/:id/settlement/regenerate and POST /api/groups/:id/settlement-plan/regenerate
+ * (Requires Auth)
+ * Regenerate settlement plan (replaces unpaid settlement_records) and broadcasts settlement_done.
+ */
+const handleRegenerateSettlement = async (req, res) => {
+    try {
+        const groupId = req.params.id;
+        const group = await get('SELECT * FROM groups WHERE id = ? AND is_deleted = 0', [groupId]);
+        if (!group) {
+            return res.status(404).json({ error: 'Group not found' });
+        }
+
+        const records = await generateOrUpdateSettlementPlan(groupId, true);
+        const settlement = (records || []).map(formatSettlementRecord);
+        emitToGroup(groupId, 'settlement_done', { groupId });
+        return res.status(200).json({ message: 'Settlement plan regenerated successfully', settlement });
+    } catch (error) {
+        console.error('Error regenerating settlement plan:', error);
+        return res.status(500).json({ error: 'Internal server error while regenerating settlement plan' });
+    }
+};
+
+router.post('/:id/settlement/regenerate', authenticateToken, handleRegenerateSettlement);
+router.post('/:id/settlement-plan/regenerate', authenticateToken, handleRegenerateSettlement);
 
 /**
  * POST /api/groups/:id/settlement
  * (Requires Auth)
- * Sync/save settlement snapshot from Android app (idempotent full replace)
+ * Sync/save settlement snapshot from Android app (idempotent replace of unpaid)
  */
 router.post('/:id/settlement', authenticateToken, async (req, res) => {
     try {
         const groupId = req.params.id;
         const settlements = req.body.settlement || req.body.settlements || [];
 
-        console.log("=== SETTLEMENT PUSH ===");
-        console.log("Group ID:", groupId);
-        console.log("Rows count:", settlements.length);
-        console.log("Data:", JSON.stringify(settlements, null, 2));
-
         const group = await get('SELECT * FROM groups WHERE id = ? AND is_deleted = 0', [groupId]);
         if (!group) {
-            console.error(`Group not found for settlement push: ${groupId}`);
             return res.status(404).json({ error: 'Group not found' });
+        }
+
+        if (req.body.regenerate === true || (!req.body.settlement && !req.body.settlements)) {
+            const records = await generateOrUpdateSettlementPlan(groupId, true);
+            emitToGroup(groupId, 'settlement_done', { groupId });
+            const settlement = (records || []).map(formatSettlementRecord);
+            return res.status(200).json({ message: 'Settlement plan regenerated successfully', settlement });
         }
 
         if (!Array.isArray(settlements)) {
@@ -1368,7 +1687,8 @@ router.post('/:id/settlement', authenticateToken, async (req, res) => {
         }
 
         const now = Date.now();
-        await run('DELETE FROM settlement_records WHERE group_id = ?', [groupId]);
+        // Replace unpaid settlement records
+        await run('DELETE FROM settlement_records WHERE group_id = ? AND paid = 0', [groupId]);
 
         for (const s of settlements) {
             const settlementId = s.id || crypto.randomUUID();
@@ -1379,29 +1699,21 @@ router.post('/:id/settlement', authenticateToken, async (req, res) => {
             const isPaid = (s.isPaid === true || s.paid === true || s.paid === 1 || s.isPaid === 1) ? 1 : 0;
 
             if (payerName && receiverName && amount > 0) {
-                await run(
-                    `INSERT INTO settlement_records (id, group_id, table_id, table_name, payer_name, receiver_name, amount, initial_amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
-                    [
-                        settlementId,
-                        groupId,
-                        s.tableId || groupId,
-                        s.tableName || 'Group Settlement',
-                        payerName,
-                        receiverName,
-                        amount,
-                        initialAmount,
-                        isPaid,
-                        s.timestamp || now,
-                        settlementId,
-                        now
-                    ]
-                );
+                const existing = await get('SELECT id, paid FROM settlement_records WHERE id = ?', [settlementId]);
+                if (!existing) {
+                    await run(
+                        `INSERT INTO settlement_records (id, group_id, table_id, table_name, payer_name, receiver_name, amount, initial_amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+                        [settlementId, groupId, s.tableId || groupId, s.tableName || 'Group Settlement', payerName, receiverName, amount, initialAmount, isPaid, s.timestamp || now, settlementId, now]
+                    );
+                }
             }
         }
 
-        console.log(`Synced ${settlements.length} settlements for group ${groupId}`);
-        return res.status(200).json({ message: 'Settlement plan synced successfully' });
+        emitToGroup(groupId, 'settlement_done', { groupId });
+        const records = await all('SELECT * FROM settlement_records WHERE group_id = ? AND paid = 0 AND is_deleted = 0 ORDER BY timestamp ASC, id ASC', [groupId]);
+        const settlement = (records || []).map(formatSettlementRecord);
+        return res.status(200).json({ message: 'Settlement plan synced successfully', settlement });
     } catch (error) {
         console.error('Error syncing settlement plan:', error);
         return res.status(500).json({ error: 'Internal server error while syncing settlement plan' });
@@ -1409,11 +1721,86 @@ router.post('/:id/settlement', authenticateToken, async (req, res) => {
 });
 
 /**
+ * Toggle / update paid status of a settlement record
+ */
+const handleToggleSettlementPaid = async (req, res) => {
+    try {
+        const groupId = req.params.id;
+        const recordId = req.params.recordId || req.body.recordId || req.body.id;
+
+        if (!recordId) {
+            return res.status(400).json({ error: 'recordId is required' });
+        }
+
+        const record = await get(
+            'SELECT * FROM settlement_records WHERE (id = ? OR server_id = ?) AND group_id = ? AND is_deleted = 0',
+            [recordId, recordId, groupId]
+        );
+
+        if (!record) {
+            return res.status(404).json({ error: 'Settlement record not found' });
+        }
+
+        const now = Date.now();
+        const nextPaid = req.body.paid !== undefined ? (req.body.paid ? 1 : 0) : (record.paid ? 0 : 1);
+
+        await run(
+            'UPDATE settlement_records SET paid = ?, updated_at = ? WHERE id = ?',
+            [nextPaid, now, record.id]
+        );
+
+        let createdPaymentId = null;
+        if (nextPaid === 1) {
+            // Check if payment row already created for this settlement transfer to ensure exactly once
+            const existingPayment = await get(
+                `SELECT id FROM payments 
+                 WHERE group_id = ? AND UPPER(TRIM(from_player)) = UPPER(TRIM(?)) AND UPPER(TRIM(to_player)) = UPPER(TRIM(?)) AND amount = ? AND is_deleted = 0
+                 AND created_at >= ?`,
+                [groupId, record.payer_name, record.receiver_name, record.amount, now - 120000]
+            );
+
+            if (!existingPayment) {
+                createdPaymentId = crypto.randomUUID();
+                await run(
+                    `INSERT INTO payments (id, group_id, from_player, to_player, amount, created_at, server_id, updated_at, is_synced, is_deleted)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+                    [createdPaymentId, groupId, record.payer_name.trim(), record.receiver_name.trim(), Number(record.amount) || 0, now, createdPaymentId, now]
+                );
+
+                emitToGroup(groupId, 'payment_created', {
+                    groupId,
+                    paymentId: createdPaymentId,
+                    fromPlayer: record.payer_name.trim(),
+                    toPlayer: record.receiver_name.trim(),
+                    amount: Number(record.amount) || 0
+                });
+            }
+        }
+
+        emitToGroup(groupId, 'settlement_done', { groupId, recordId: record.id, paid: Boolean(nextPaid) });
+        return res.status(200).json({
+            message: 'Settlement record updated',
+            recordId: record.id,
+            isPaid: Boolean(nextPaid),
+            paid: Boolean(nextPaid),
+            paymentId: createdPaymentId
+        });
+    } catch (error) {
+        console.error('Error toggling settlement paid:', error);
+        return res.status(500).json({ error: 'Internal server error while toggling settlement paid' });
+    }
+};
+
+router.post('/:id/settlement/:recordId/toggle-paid', authenticateToken, handleToggleSettlementPaid);
+router.post('/:id/settlement/toggle-paid', authenticateToken, handleToggleSettlementPaid);
+router.patch('/:id/settlement/:recordId/paid', authenticateToken, handleToggleSettlementPaid);
+
+/**
  * POST /api/groups/:id/payments
  * (Requires Auth)
  * Record a payment between two players in a group
  */
-router.post('/:id/payments', authenticateToken, async (req, res) => {
+router.post('/:id/payments', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const groupId = req.params.id;
         const { fromPlayer, toPlayer, amount } = req.body;
@@ -1444,10 +1831,564 @@ router.post('/:id/payments', authenticateToken, async (req, res) => {
             [now, groupId, fromPlayer.trim(), toPlayer.trim()]
         );
 
+        emitToGroup(groupId, 'payment_created', {
+            groupId,
+            paymentId,
+            fromPlayer: fromPlayer.trim(),
+            toPlayer: toPlayer.trim(),
+            amount: numAmount
+        });
+        emitToGroup(groupId, 'settlement_done', { groupId });
+
         return res.status(201).json({ message: 'Payment recorded successfully', paymentId });
     } catch (error) {
         console.error('Error recording payment:', error);
         return res.status(500).json({ error: 'Internal server error while recording payment' });
+    }
+});
+
+/**
+ * GET /api/groups/:id/payments
+ * (Requires Auth)
+ * Return all active payments for a group (is_deleted = 0)
+ */
+router.get('/:id/payments', authenticateToken, async (req, res) => {
+    try {
+        const groupId = req.params.id;
+        const group = await get('SELECT id FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) {
+            return res.status(404).json({ error: 'Group not found' });
+        }
+        const actualGroupId = group.id;
+
+        const payments = await all(
+            `SELECT id, group_id, from_player, to_player, amount, created_at, updated_at
+             FROM payments
+             WHERE (group_id = ? OR group_id = ?) AND is_deleted = 0
+             ORDER BY created_at DESC`,
+            [actualGroupId, groupId]
+        );
+
+        return res.status(200).json({
+            payments: payments.map(p => ({
+                id: p.id,
+                groupId: p.group_id,
+                group_id: p.group_id,
+                fromPlayer: p.from_player,
+                from_player: p.from_player,
+                toPlayer: p.to_player,
+                to_player: p.to_player,
+                amount: p.amount,
+                createdAt: p.created_at,
+                created_at: p.created_at,
+                updatedAt: p.updated_at,
+                updated_at: p.updated_at
+            }))
+        });
+    } catch (error) {
+        console.error('Error fetching group payments:', error);
+        return res.status(500).json({ error: 'Internal server error while fetching group payments' });
+    }
+});
+
+/**
+ * DELETE /api/groups/:id/payments/:paymentId
+ * (Requires Auth)
+ * Soft-delete a payment record (sets is_deleted = 1) and recompute balances live
+ */
+router.delete('/:id/payments/:paymentId', authenticateToken, async (req, res) => {
+    try {
+        const { id: groupId, paymentId } = req.params;
+        const group = await get('SELECT id FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) {
+            return res.status(404).json({ error: 'Group not found' });
+        }
+        const actualGroupId = group.id;
+
+        const payment = await get(
+            `SELECT * FROM payments WHERE (id = ? OR server_id = ?) AND (group_id = ? OR group_id = ?) AND is_deleted = 0`,
+            [paymentId, paymentId, actualGroupId, groupId]
+        );
+        if (!payment) {
+            return res.status(404).json({ error: 'Payment not found' });
+        }
+
+        const now = Date.now();
+        await run(
+            `UPDATE payments SET is_deleted = 1, updated_at = ? WHERE id = ?`,
+            [now, payment.id]
+        );
+
+        emitToGroup(actualGroupId, 'payment_deleted', {
+            groupId: actualGroupId,
+            paymentId: payment.id
+        });
+        emitToGroup(actualGroupId, 'settlement_done', { groupId: actualGroupId });
+
+        return res.status(200).json({
+            message: 'Payment deleted successfully',
+            paymentId: payment.id
+        });
+    } catch (error) {
+        console.error('Error deleting payment:', error);
+        return res.status(500).json({ error: 'Internal server error while deleting payment' });
+    }
+});
+
+/**
+ * PUT /api/groups/:id/payments/:paymentId
+ * (Requires Auth)
+ * Edit a payment record (amount, from_player, to_player) and recompute balances live
+ */
+router.put('/:id/payments/:paymentId', authenticateToken, async (req, res) => {
+    try {
+        const { id: groupId, paymentId } = req.params;
+        const { amount, fromPlayer, toPlayer } = req.body;
+
+        const group = await get('SELECT id FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) {
+            return res.status(404).json({ error: 'Group not found' });
+        }
+        const actualGroupId = group.id;
+
+        const payment = await get(
+            `SELECT * FROM payments WHERE (id = ? OR server_id = ?) AND (group_id = ? OR group_id = ?) AND is_deleted = 0`,
+            [paymentId, paymentId, actualGroupId, groupId]
+        );
+        if (!payment) {
+            return res.status(404).json({ error: 'Payment not found' });
+        }
+
+        const newAmount = amount !== undefined ? Number(amount) : payment.amount;
+        const newFrom = fromPlayer !== undefined ? fromPlayer.trim() : payment.from_player;
+        const newTo = toPlayer !== undefined ? toPlayer.trim() : payment.to_player;
+
+        if (isNaN(newAmount) || newAmount <= 0) {
+            return res.status(400).json({ error: 'Payment amount must be a positive number' });
+        }
+        if (!newFrom || !newTo) {
+            return res.status(400).json({ error: 'From and To players cannot be empty' });
+        }
+
+        const now = Date.now();
+        await run(
+            `UPDATE payments
+             SET amount = ?, from_player = ?, to_player = ?, updated_at = ?
+             WHERE id = ?`,
+            [newAmount, newFrom, newTo, now, payment.id]
+        );
+
+        emitToGroup(actualGroupId, 'payment_updated', {
+            groupId: actualGroupId,
+            paymentId: payment.id,
+            fromPlayer: newFrom,
+            toPlayer: newTo,
+            amount: newAmount
+        });
+        emitToGroup(actualGroupId, 'settlement_done', { groupId: actualGroupId });
+
+        return res.status(200).json({
+            message: 'Payment updated successfully',
+            payment: {
+                id: payment.id,
+                groupId: actualGroupId,
+                fromPlayer: newFrom,
+                toPlayer: newTo,
+                amount: newAmount,
+                updatedAt: now
+            }
+        });
+    } catch (error) {
+        console.error('Error updating payment:', error);
+        return res.status(500).json({ error: 'Internal server error while updating payment' });
+    }
+});
+
+const entryFeeReconcileCache = new Map();
+const ENTRY_FEE_RECONCILE_TTL_MS = 30000;
+
+/**
+ * GET /api/groups/:id/entry-fees
+ * Return all entry fee records for this group (single source of truth with players table)
+ */
+router.get('/:id/entry-fees', authenticateToken, async (req, res) => {
+    try {
+        const groupId = req.params.id;
+        const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) return res.status(404).json({ error: 'Group not found' });
+
+        const actualGroupId = group.id;
+        const now = Date.now();
+        const lastReconciledAt = entryFeeReconcileCache.get(actualGroupId) || 0;
+        const shouldReconcile = req.query.forceReconcile === '1' || (now - lastReconciledAt > ENTRY_FEE_RECONCILE_TTL_MS);
+
+        if (shouldReconcile) {
+            // Auto-seed and synchronize any missing or out-of-sync entry fee records from active players (throttled + O(N) map lookup)
+            const seatedPlayers = await all(
+                `SELECT p.id, p.table_id, p.name, p.entry_fee_paid, p.created_at, t.name as table_name, t.entry_fee, t.server_id as table_server_id
+                 FROM players p
+                 JOIN tables t ON (p.table_id = t.id OR p.table_id = t.server_id)
+                 WHERE (t.group_id = ? OR t.group_id = ?) 
+                   AND (t.has_entry_fee = 1 OR (t.entry_fee IS NOT NULL AND t.entry_fee > 0)) 
+                   AND p.is_deleted = 0 AND t.is_deleted = 0`,
+                [actualGroupId, groupId]
+            );
+
+            const existingFeeRecords = await all(
+                `SELECT id, table_id, player_name, paid, amount
+                 FROM entry_fee_records
+                 WHERE (group_id = ? OR group_id = ?) AND is_deleted = 0`,
+                [actualGroupId, groupId]
+            );
+
+            const feeLookup = new Map();
+            for (const f of existingFeeRecords) {
+                const key = `${(f.table_id || '').trim()}::${(f.player_name || '').trim().toLowerCase()}`;
+                feeLookup.set(key, f);
+            }
+
+            for (const p of seatedPlayers) {
+                const normName = (p.name || '').trim().toLowerCase();
+                const matched =
+                    feeLookup.get(`${(p.table_id || '').trim()}::${normName}`) ||
+                    (p.table_server_id ? feeLookup.get(`${String(p.table_server_id).trim()}::${normName}`) : undefined);
+
+                if (!matched) {
+                    const newEfId = crypto.randomUUID();
+                    const numFee = Number(p.entry_fee) || 0;
+                    await run(
+                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+                        [
+                            newEfId,
+                            actualGroupId,
+                            p.table_id,
+                            p.table_name || 'Table',
+                            p.name,
+                            numFee,
+                            p.entry_fee_paid ? 1 : 0,
+                            p.created_at || now,
+                            newEfId,
+                            now
+                        ]
+                    );
+                    feeLookup.set(`${(p.table_id || '').trim()}::${normName}`, {
+                        id: newEfId,
+                        table_id: p.table_id,
+                        player_name: p.name,
+                        paid: p.entry_fee_paid ? 1 : 0,
+                        amount: numFee
+                    });
+                } else if (Boolean(matched.paid) !== Boolean(p.entry_fee_paid)) {
+                    const unifiedPaid = (matched.paid || p.entry_fee_paid) ? 1 : 0;
+                    await run('UPDATE entry_fee_records SET paid = ?, updated_at = ? WHERE id = ?', [unifiedPaid, now, matched.id]);
+                    await run('UPDATE players SET entry_fee_paid = ?, updated_at = ? WHERE id = ?', [unifiedPaid, now, p.id]);
+                    matched.paid = unifiedPaid;
+                }
+            }
+            entryFeeReconcileCache.set(actualGroupId, now);
+        }
+
+        const records = await all(
+            `SELECT id, group_id, table_id, table_name, player_name, amount, paid, timestamp, updated_at
+             FROM entry_fee_records
+             WHERE (group_id = ? OR group_id = ?) AND is_deleted = 0
+             ORDER BY timestamp DESC`,
+            [actualGroupId, groupId]
+        );
+
+        // O(N) deduplication by (player_name, tableId / tableName)
+        const dedupedRecords = [];
+        const byTableId = new Map();
+        const byTableName = new Map();
+        for (const r of records) {
+            const normPlayer = (r.player_name || '').trim().toLowerCase();
+            const normTableId = (r.table_id || '').trim();
+            const normTableName = (r.table_name || '').trim().toLowerCase();
+
+            const idKey = normTableId ? `${normPlayer}::id::${normTableId}` : null;
+            const nameKey = normTableName ? `${normPlayer}::name::${normTableName}` : null;
+            const existing = (idKey && byTableId.get(idKey)) || (nameKey && byTableName.get(nameKey));
+
+            if (!existing) {
+                const copy = { ...r };
+                dedupedRecords.push(copy);
+                if (idKey) byTableId.set(idKey, copy);
+                if (nameKey) byTableName.set(nameKey, copy);
+            } else {
+                if (r.paid) existing.paid = 1;
+                if ((!existing.amount || existing.amount <= 0) && r.amount > 0) {
+                    existing.amount = r.amount;
+                }
+                if (!existing.table_name && r.table_name) existing.table_name = r.table_name;
+                if (!existing.table_id && r.table_id) existing.table_id = r.table_id;
+                if (idKey) byTableId.set(idKey, existing);
+                if (nameKey) byTableName.set(nameKey, existing);
+            }
+        }
+
+        const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
+        const isOwner = group.owner_user_id === req.user.id || group.created_by === req.user.id;
+        const membership = await get('SELECT * FROM group_members WHERE user_id = ? AND group_id = ?', [req.user.id, actualGroupId]);
+        const isGroupAdmin = isSuperAdmin || isOwner || (membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN'));
+
+        return res.json({
+            canManage: Boolean(isGroupAdmin),
+            isAdmin: Boolean(isGroupAdmin),
+            entryFees: dedupedRecords.map(r => ({
+                id: r.id,
+                groupId: r.group_id,
+                tableId: r.table_id,
+                tableName: r.table_name,
+                playerName: r.player_name,
+                amount: Number(r.amount) || 0,
+                paid: Boolean(r.paid),
+                timestamp: r.timestamp,
+                updatedAt: r.updated_at
+            }))
+        });
+    } catch (err) {
+        console.error('Error fetching group entry fees:', err);
+        return res.status(500).json({ error: 'Failed to fetch entry fees' });
+    }
+});
+
+/**
+ * PUT /api/groups/:id/entry-fees/:feeId
+ * Update entry fee paid status and/or amount, sync with players table, emit entry_fee_updated
+ */
+router.put('/:id/entry-fees/:feeId', authenticateToken, async (req, res) => {
+    try {
+        const { id: groupId, feeId } = req.params;
+        const { paid, amount } = req.body;
+
+        const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) return res.status(404).json({ error: 'Group not found' });
+
+        const actualGroupId = group.id;
+
+        // Authorization check: super admin / group creator/owner / group admin
+        const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
+        const isOwner = group.owner_user_id === req.user.id || group.created_by === req.user.id;
+        const membership = await get('SELECT * FROM group_members WHERE user_id = ? AND group_id = ?', [req.user.id, actualGroupId]);
+        const isGroupAdmin = isSuperAdmin || isOwner || (membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN'));
+
+        if (!isGroupAdmin) {
+            return res.status(403).json({ error: 'Permission denied: admin privileges required' });
+        }
+
+        let record = await get(
+            `SELECT * FROM entry_fee_records 
+             WHERE (id = ? OR server_id = ?) AND (group_id = ? OR group_id = ?) AND is_deleted = 0`,
+            [feeId, feeId, actualGroupId, groupId]
+        );
+
+        if (!record) {
+            // Check if feeId is a player id
+            const player = await get(
+                `SELECT p.*, t.name as table_name, t.entry_fee, t.group_id
+                 FROM players p
+                 JOIN tables t ON p.table_id = t.id
+                 WHERE (p.id = ? OR p.server_id = ?) AND (t.group_id = ? OR t.group_id = ?) AND p.is_deleted = 0`,
+                [feeId, feeId, actualGroupId, groupId]
+            );
+            if (player) {
+                record = await get(
+                    `SELECT * FROM entry_fee_records
+                     WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                    [player.table_id, player.table_id, player.name]
+                );
+                if (!record) {
+                    const newEfId = crypto.randomUUID();
+                    const now = Date.now();
+                    await run(
+                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+                        [
+                            newEfId,
+                            actualGroupId,
+                            player.table_id,
+                            player.table_name || 'Table',
+                            player.name,
+                            Number(player.entry_fee) || 0,
+                            player.entry_fee_paid ? 1 : 0,
+                            player.created_at || now,
+                            newEfId,
+                            now
+                        ]
+                    );
+                    record = await get('SELECT * FROM entry_fee_records WHERE id = ?', [newEfId]);
+                }
+            }
+        }
+
+        if (!record) {
+            return res.status(404).json({ error: 'Entry fee record not found' });
+        }
+
+        const now = Date.now();
+        const newPaid = paid !== undefined ? ((paid === true || paid === 1 || paid === 'true') ? 1 : 0) : record.paid;
+        const newAmount = (amount !== undefined && !isNaN(Number(amount))) ? Number(amount) : record.amount;
+
+        // Atomic update of both stores
+        await run(
+            `UPDATE entry_fee_records
+             SET paid = ?, amount = ?, updated_at = ?, is_synced = 1
+             WHERE id = ?`,
+            [newPaid, newAmount, now, record.id]
+        );
+
+        // Synchronize with players table
+        let matchedPlayerId = null;
+        if (record.table_id && record.player_name) {
+            const matchedPlayer = await get(
+                `SELECT id FROM players 
+                 WHERE (table_id = ? OR table_id IN (SELECT id FROM tables WHERE id = ? OR server_id = ?))
+                   AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                [record.table_id, record.table_id, record.table_id, record.player_name]
+            );
+            if (matchedPlayer) {
+                matchedPlayerId = matchedPlayer.id;
+            }
+            await run(
+                `UPDATE players
+                 SET entry_fee_paid = ?, updated_at = ?
+                 WHERE (table_id = ? OR table_id IN (SELECT id FROM tables WHERE id = ? OR server_id = ?))
+                   AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                [newPaid, now, record.table_id, record.table_id, record.table_id, record.player_name]
+            );
+        }
+
+        let paidCount = null;
+        let seatedCount = null;
+        if (record.table_id) {
+            const tPlayers = await all(
+                `SELECT id, name, entry_fee_paid FROM players 
+                 WHERE (table_id = ? OR table_id IN (SELECT id FROM tables WHERE id = ? OR server_id = ?)) AND is_deleted = 0`,
+                [record.table_id, record.table_id, record.table_id]
+            );
+            const tFees = await all(
+                `SELECT player_name, paid FROM entry_fee_records 
+                 WHERE (table_id = ? OR table_id IN (SELECT id FROM tables WHERE id = ? OR server_id = ?)) AND is_deleted = 0`,
+                [record.table_id, record.table_id, record.table_id]
+            );
+            seatedCount = tPlayers.length;
+            paidCount = tPlayers.filter(p => {
+                const f = tFees.find(x => (x.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
+                return Boolean(p.entry_fee_paid || (f && f.paid));
+            }).length;
+        }
+
+        const eventPayload = {
+            groupId: actualGroupId,
+            feeId: record.id,
+            paid: Boolean(newPaid),
+            amount: newAmount,
+            playerName: record.player_name,
+            tableId: record.table_id,
+            playerId: matchedPlayerId,
+            paidCount,
+            seatedCount
+        };
+
+        // Emit entry_fee_updated to group room
+        emitToGroup(actualGroupId, 'entry_fee_updated', eventPayload);
+        if (actualGroupId !== groupId) {
+            emitToGroup(groupId, 'entry_fee_updated', eventPayload);
+        }
+        if (record.table_id) {
+            emitToTable(record.table_id, 'entry_fee_updated', eventPayload);
+            emitToTable(record.table_id, 'player_updated', {
+                tableId: record.table_id,
+                playerId: matchedPlayerId,
+                playerName: record.player_name,
+                entryFeePaid: Boolean(newPaid)
+            });
+            emitToTable(record.table_id, 'table_updated', {
+                tableId: record.table_id
+            });
+        }
+
+        return res.json({
+            message: 'Entry fee updated successfully',
+            entryFee: {
+                id: record.id,
+                groupId: actualGroupId,
+                tableId: record.table_id,
+                tableName: record.table_name,
+                playerName: record.player_name,
+                amount: newAmount,
+                paid: Boolean(newPaid),
+                timestamp: record.timestamp,
+                updatedAt: now
+            }
+        });
+    } catch (err) {
+        console.error('Error updating entry fee record:', err);
+        return res.status(500).json({ error: 'Failed to update entry fee record' });
+    }
+});
+
+/**
+ * DELETE /api/groups/:id/entry-fees/:feeId
+ * Soft delete entry fee record, admin only, emit entry_fee_updated
+ */
+router.delete('/:id/entry-fees/:feeId', authenticateToken, async (req, res) => {
+    try {
+        const { id: groupId, feeId } = req.params;
+        const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) return res.status(404).json({ error: 'Group not found' });
+
+        const actualGroupId = group.id;
+
+        const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
+        const isOwner = group.owner_user_id === req.user.id || group.created_by === req.user.id;
+        const membership = await get('SELECT * FROM group_members WHERE user_id = ? AND group_id = ?', [req.user.id, actualGroupId]);
+        const isGroupAdmin = isSuperAdmin || isOwner || (membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN'));
+
+        if (!isGroupAdmin) {
+            return res.status(403).json({ error: 'Permission denied: admin privileges required' });
+        }
+
+        const record = await get(
+            `SELECT * FROM entry_fee_records 
+             WHERE (id = ? OR server_id = ?) AND (group_id = ? OR group_id = ?) AND is_deleted = 0`,
+            [feeId, feeId, actualGroupId, groupId]
+        );
+        if (!record) return res.status(404).json({ error: 'Entry fee record not found' });
+
+        const now = Date.now();
+        await run(`UPDATE entry_fee_records SET is_deleted = 1, updated_at = ? WHERE id = ?`, [now, record.id]);
+
+        if (record.table_id && record.player_name) {
+            await run(
+                `UPDATE players
+                 SET entry_fee_paid = 0, updated_at = ?
+                 WHERE (table_id = ? OR table_id IN (SELECT id FROM tables WHERE id = ? OR server_id = ?))
+                   AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                [now, record.table_id, record.table_id, record.table_id, record.player_name]
+            );
+        }
+
+        const eventPayload = {
+            groupId: actualGroupId,
+            feeId: record.id,
+            tableId: record.table_id,
+            deleted: true
+        };
+
+        emitToGroup(actualGroupId, 'entry_fee_updated', eventPayload);
+        if (actualGroupId !== groupId) {
+            emitToGroup(groupId, 'entry_fee_updated', eventPayload);
+        }
+        if (record.table_id) {
+            emitToTable(record.table_id, 'entry_fee_updated', eventPayload);
+        }
+
+        return res.json({ message: 'Entry fee deleted successfully' });
+    } catch (err) {
+        console.error('Error deleting entry fee:', err);
+        return res.status(500).json({ error: 'Failed to delete entry fee' });
     }
 });
 
@@ -1526,6 +2467,248 @@ router.get('/:id/stats', authenticateToken, async (req, res) => {
     } catch (error) {
         console.error('Error fetching group stats:', error);
         return res.status(500).json({ error: 'Internal server error while fetching group stats' });
+    }
+});
+
+/**
+ * GET /api/groups/:id/leaderboard
+ * Chronological closed-table standings and rank progression history for bump chart
+ */
+router.get('/:id/leaderboard', authenticateToken, async (req, res) => {
+    try {
+        const groupId = req.params.id;
+        const group = await get(
+            'SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0',
+            [groupId, groupId]
+        );
+        if (!group) {
+            return res.status(404).json({ error: 'Group not found' });
+        }
+
+        const actualGroupId = group.id;
+
+        // 1. Fetch all non-deleted CLOSED tables chronologically
+        const closedTables = await all(
+            `SELECT id, name, closed_at, created_at
+             FROM tables
+             WHERE (group_id = ? OR group_id = ?)
+               AND is_deleted = 0
+               AND UPPER(COALESCE(status, '')) = 'CLOSED'
+             ORDER BY COALESCE(closed_at, created_at) ASC, id ASC`,
+            [actualGroupId, groupId]
+        );
+
+        if (closedTables.length === 0) {
+            return res.status(200).json({
+                groupId: actualGroupId,
+                snapshots: [],
+                leaderboard: []
+            });
+        }
+
+        const tableIds = closedTables.map(t => t.id);
+        const placeholders = tableIds.map(() => '?').join(',');
+
+        // 2. Single batch query for all player sessions + buy-ins + exits across closed tables (zero N+1)
+        const sessionRows = await all(
+            `SELECT p.id AS player_id,
+                    p.table_id,
+                    p.user_id,
+                    p.name,
+                    u.username,
+                    u.display_name,
+                    u.avatar_id,
+                    COALESCE((SELECT SUM(b.amount) FROM buy_ins b WHERE b.player_id = p.id AND b.is_deleted = 0), 0) AS total_buy_ins,
+                    COALESCE((SELECT SUM(e.amount) FROM exit_records e WHERE e.player_id = p.id AND e.is_deleted = 0), 0) AS total_exits
+             FROM players p
+             LEFT JOIN users u ON p.user_id = u.id
+             WHERE p.table_id IN (${placeholders}) AND p.is_deleted = 0`,
+            tableIds
+        );
+
+        // 3. Build unified player identity map (user_id takes precedence; link unlinked name rows matching username/display_name)
+        const nameToUserKey = new Map();
+        for (const row of sessionRows) {
+            if (row.user_id) {
+                const uKey = `u:${row.user_id}`;
+                const candidates = [row.name, row.username, row.display_name]
+                    .map(v => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+                    .filter(Boolean);
+                for (const c of candidates) {
+                    if (!nameToUserKey.has(c)) {
+                        nameToUserKey.set(c, uKey);
+                    }
+                }
+            }
+        }
+
+        const resolveIdentityKey = (row) => {
+            if (row.user_id) return `u:${row.user_id}`;
+            const normName = (row.name || '').trim().toLowerCase();
+            if (normName && nameToUserKey.has(normName)) {
+                return nameToUserKey.get(normName);
+            }
+            return `n:${normName || row.player_id}`;
+        };
+
+        // Group session rows by table_id
+        const rowsByTable = new Map();
+        for (const row of sessionRows) {
+            if (!rowsByTable.has(row.table_id)) {
+                rowsByTable.set(row.table_id, []);
+            }
+            rowsByTable.get(row.table_id).push(row);
+        }
+
+        const formatDateLabel = (ts) => {
+            const d = new Date(Number(ts) || Date.now());
+            if (isNaN(d.getTime())) return '';
+            return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        };
+
+        const snapshots = [];
+        const playerStates = new Map(); // key -> running player state
+
+        for (let i = 0; i < closedTables.length; i++) {
+            const tbl = closedTables[i];
+            const closedAt = Number(tbl.closed_at || tbl.created_at || 0);
+            const dateLabel = formatDateLabel(closedAt);
+
+            snapshots.push({
+                index: i,
+                tableId: tbl.id,
+                tableName: tbl.name,
+                closedAt,
+                dateLabel
+            });
+
+            // Aggregate per-table net by unified identity (handles any duplicate seat rows safely)
+            const tablePlayerNets = new Map();
+            const tblRows = rowsByTable.get(tbl.id) || [];
+            for (const r of tblRows) {
+                const key = resolveIdentityKey(r);
+                const buyIns = Number(r.total_buy_ins) || 0;
+                const exits = Number(r.total_exits) || 0;
+                const net = exits - buyIns;
+
+                if (!tablePlayerNets.has(key)) {
+                    tablePlayerNets.set(key, {
+                        playerId: r.player_id,
+                        userId: r.user_id || null,
+                        name: (r.display_name || r.name || r.username || 'Player').trim(),
+                        avatarId: r.avatar_id || 'avatar_1',
+                        sessionNet: net
+                    });
+                } else {
+                    const prev = tablePlayerNets.get(key);
+                    prev.sessionNet += net;
+                    if (!prev.userId && r.user_id) prev.userId = r.user_id;
+                    if (r.display_name && r.display_name.trim()) prev.name = r.display_name.trim();
+                    if (r.avatar_id && prev.avatarId === 'avatar_1') prev.avatarId = r.avatar_id;
+                }
+            }
+
+            // Update running cumulative stats for players who participated in this table
+            for (const [key, entry] of tablePlayerNets.entries()) {
+                if (!playerStates.has(key)) {
+                    playerStates.set(key, {
+                        key,
+                        playerId: entry.playerId,
+                        userId: entry.userId,
+                        name: entry.name,
+                        avatarId: entry.avatarId,
+                        cumulativeNet: 0,
+                        tablesPlayed: 0,
+                        winningSessions: 0,
+                        bestSessionNet: null,
+                        history: []
+                    });
+                }
+                const st = playerStates.get(key);
+                if (!st.userId && entry.userId) st.userId = entry.userId;
+                if (entry.name && (!st.name || st.name === 'Player')) st.name = entry.name;
+                if (entry.avatarId && st.avatarId === 'avatar_1') st.avatarId = entry.avatarId;
+
+                st.cumulativeNet += entry.sessionNet;
+                st.tablesPlayed += 1;
+                if (entry.sessionNet > 0) st.winningSessions += 1;
+                st.bestSessionNet = st.bestSessionNet === null
+                    ? entry.sessionNet
+                    : Math.max(st.bestSessionNet, entry.sessionNet);
+            }
+
+            // Rank all active-to-date players after snapshot t_i
+            const activePlayers = Array.from(playerStates.values());
+            activePlayers.sort((a, b) => {
+                if (b.cumulativeNet !== a.cumulativeNet) return b.cumulativeNet - a.cumulativeNet;
+                if (b.winningSessions !== a.winningSessions) return b.winningSessions - a.winningSessions;
+                return a.name.localeCompare(b.name);
+            });
+
+            activePlayers.forEach((st, idx) => {
+                const rank = idx + 1;
+                const playedThisTable = tablePlayerNets.has(st.key);
+                st.history.push({
+                    snapshotIndex: i,
+                    tableId: tbl.id,
+                    tableName: tbl.name,
+                    closedAt,
+                    dateLabel,
+                    rank,
+                    cumulativeNet: st.cumulativeNet,
+                    sessionNet: playedThisTable ? tablePlayerNets.get(st.key).sessionNet : null
+                });
+            });
+        }
+
+        // Filter out soft-removed group members from active leaderboard standings while preserving historical calculations
+        const removedRows = await all(
+            'SELECT user_id FROM group_members WHERE group_id = ? AND COALESCE(is_deleted, 0) = 1',
+            [actualGroupId]
+        );
+        const removedUserIds = new Set(removedRows.map(r => String(r.user_id)));
+
+        // Build final leaderboard sorted by latest rank ASC
+        const leaderboard = Array.from(playerStates.values())
+            .filter(st => !(st.userId && removedUserIds.has(String(st.userId))))
+            .map(st => {
+                const last = st.history[st.history.length - 1];
+                const prev = st.history.length >= 2 ? st.history[st.history.length - 2] : null;
+                const rank = last ? last.rank : 0;
+                const previousRank = prev ? prev.rank : null;
+                const rankDelta = previousRank !== null ? previousRank - rank : 0;
+                const winRate = st.tablesPlayed > 0
+                    ? Math.round((st.winningSessions / st.tablesPlayed) * 100)
+                    : 0;
+
+                return {
+                    playerId: st.playerId,
+                    userId: st.userId,
+                    name: st.name,
+                    displayName: st.name,
+                    avatarId: st.avatarId,
+                    rank,
+                    previousRank,
+                    rankDelta,
+                    cumulativeNet: st.cumulativeNet,
+                    tablesPlayed: st.tablesPlayed,
+                    winningSessions: st.winningSessions,
+                    winRate,
+                    bestSessionNet: st.bestSessionNet ?? 0,
+                    history: st.history
+                };
+            })
+            .sort((a, b) => a.rank - b.rank)
+            .map((item, idx) => ({ ...item, rank: idx + 1 }));
+
+        return res.status(200).json({
+            groupId: actualGroupId,
+            snapshots,
+            leaderboard
+        });
+    } catch (error) {
+        console.error('Error computing group leaderboard:', error);
+        return res.status(500).json({ error: 'Internal server error while computing leaderboard' });
     }
 });
 
@@ -1726,7 +2909,7 @@ router.post('/:id/claim-player', authenticateToken, async (req, res) => {
 router.post('/:id/join-new-player', authenticateToken, async (req, res) => {
     try {
         const groupId = req.params.id;
-        const { playerName } = req.body;
+        const { playerName, name, player_name } = req.body;
         const userId = req.user.id;
 
         const group = await get('SELECT * FROM groups WHERE id = ? AND is_deleted = 0', [groupId]);
@@ -1734,7 +2917,7 @@ router.post('/:id/join-new-player', authenticateToken, async (req, res) => {
             return res.status(404).json({ error: 'Group not found' });
         }
 
-        const chosenName = (playerName && playerName.trim()) ? playerName.trim() : req.user.username;
+        const chosenName = (playerName || name || player_name || '').trim() || req.user.username;
         const now = Date.now();
 
         await run(
@@ -1775,5 +2958,730 @@ router.post('/:id/join-new-player', authenticateToken, async (req, res) => {
         return res.status(500).json({ error: 'Internal server error while creating new player' });
     }
 });
+
+const RESET_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function generateResetCode(length = 6) {
+    const bytes = crypto.randomBytes(length);
+    let code = '';
+    for (let i = 0; i < length; i++) {
+        code += RESET_CODE_ALPHABET[bytes[i] % RESET_CODE_ALPHABET.length];
+    }
+    return code;
+}
+
+async function isGroupAdminOrSuperAdmin(user, group) {
+    if (!user || !group) return false;
+    if (user.role === 'SUPER_ADMIN') return true;
+    if (group.owner_user_id === user.id || group.created_by === user.id) return true;
+    const membership = await get(
+        'SELECT role FROM group_members WHERE user_id = ? AND group_id = ?',
+        [user.id, group.id]
+    );
+    return Boolean(membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN'));
+}
+
+/**
+ * GET /api/groups/:groupId/password-resets
+ * List pending & active approved password reset requests for members of this group (SUPER_ADMIN only)
+ */
+router.get('/:groupId/password-resets', authenticateToken, requireSuperAdmin, async (req, res) => {
+    try {
+        const groupId = req.params.groupId;
+        const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) return res.status(404).json({ error: 'Group not found' });
+
+        const now = Date.now();
+        // Auto-expire stale requests
+        await run(
+            `UPDATE password_reset_requests SET status = 'EXPIRED'
+             WHERE status IN ('PENDING', 'APPROVED') AND expires_at IS NOT NULL AND expires_at < ?`,
+            [now]
+        );
+
+        const rows = await all(
+            `SELECT pr.id, pr.user_id, pr.username, u.display_name, u.avatar_id,
+                    pr.reset_code, pr.status, pr.expires_at, pr.created_at, pr.resolved_at
+             FROM password_reset_requests pr
+             JOIN users u ON u.id = pr.user_id
+             WHERE pr.status IN ('PENDING', 'APPROVED')
+               AND (pr.expires_at IS NULL OR pr.expires_at >= ?)
+               AND (
+                 pr.user_id IN (SELECT user_id FROM group_members WHERE group_id = ?)
+                 OR pr.user_id IN (
+                   SELECT DISTINCT p.user_id FROM players p
+                   JOIN tables t ON p.table_id = t.id
+                   WHERE t.group_id = ? AND p.user_id IS NOT NULL AND p.is_deleted = 0 AND t.is_deleted = 0
+                 )
+               )
+             ORDER BY CASE WHEN pr.status = 'PENDING' THEN 0 ELSE 1 END, pr.created_at DESC`,
+            [now, group.id, group.id]
+        );
+
+        return res.status(200).json({
+            requests: rows.map(r => ({
+                id: r.id,
+                userId: r.user_id,
+                username: r.username,
+                displayName: r.display_name || r.username,
+                avatarId: r.avatar_id || 'avatar_1',
+                resetCode: r.reset_code || null,
+                status: r.status,
+                expiresAt: r.expires_at,
+                createdAt: r.created_at,
+                resolvedAt: r.resolved_at
+            }))
+        });
+    } catch (error) {
+        console.error('Error fetching group password resets:', error);
+        return res.status(500).json({ error: 'Failed to load password reset requests' });
+    }
+});
+
+/**
+ * POST /api/groups/:groupId/members/:userId/reset-password
+ * SUPER_ADMIN only: generates a 6-char reset code (24h) OR directly sets a temporary password
+ */
+router.post('/:groupId/members/:userId/reset-password', authenticateToken, requireSuperAdmin, async (req, res) => {
+    try {
+        const { groupId, userId: targetUserId } = req.params;
+        const { newPassword, generateCode } = req.body || {};
+
+        const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [groupId, groupId]);
+        if (!group) return res.status(404).json({ error: 'Group not found' });
+
+        const targetUser = await get('SELECT id, username, display_name, role FROM users WHERE id = ?', [targetUserId]);
+        if (!targetUser) {
+            return res.status(404).json({ error: 'Target user not found' });
+        }
+
+        if (req.user.role !== 'SUPER_ADMIN') {
+            const memberRow = await get(
+                `SELECT 1 AS ok FROM group_members WHERE user_id = ? AND group_id = ?
+                 UNION
+                 SELECT 1 AS ok FROM players p JOIN tables t ON p.table_id = t.id
+                 WHERE p.user_id = ? AND t.group_id = ? AND p.is_deleted = 0 AND t.is_deleted = 0
+                 LIMIT 1`,
+                [targetUserId, group.id, targetUserId, group.id]
+            );
+            if (!memberRow) {
+                return res.status(403).json({ error: 'Target user is not a member of this group' });
+            }
+        }
+
+        const now = Date.now();
+        if (newPassword !== undefined && newPassword !== null && String(newPassword).length > 0 && !generateCode) {
+            if (String(newPassword).length < 6) {
+                return res.status(400).json({ error: 'New password must be at least 6 characters long' });
+            }
+            const passwordHash = await bcrypt.hash(String(newPassword), 10);
+            await run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [passwordHash, now, targetUser.id]);
+            await run(
+                `UPDATE password_reset_requests SET status = 'COMPLETED', resolved_by = ?, resolved_at = ?
+                 WHERE user_id = ? AND status IN ('PENDING', 'APPROVED')`,
+                [req.user.id, now, targetUser.id]
+            );
+            return res.status(200).json({
+                message: `Password updated for ${targetUser.username}`,
+                mode: 'direct',
+                userId: targetUser.id,
+                username: targetUser.username
+            });
+        }
+
+        // Default / generateCode: create or approve a 6-char 24h reset code
+        const resetCode = generateResetCode(6);
+        const expiresAt = now + 24 * 60 * 60 * 1000;
+        const existingPending = await get(
+            `SELECT id FROM password_reset_requests WHERE user_id = ? AND status = 'PENDING' ORDER BY created_at DESC LIMIT 1`,
+            [targetUser.id]
+        );
+
+        let requestId;
+        if (existingPending) {
+            requestId = existingPending.id;
+            await run(
+                `UPDATE password_reset_requests
+                 SET reset_code = ?, status = 'APPROVED', expires_at = ?, resolved_by = ?, resolved_at = ?
+                 WHERE id = ?`,
+                [resetCode, expiresAt, req.user.id, now, requestId]
+            );
+        } else {
+            requestId = crypto.randomUUID();
+            await run(
+                `INSERT INTO password_reset_requests (id, user_id, username, reset_code, status, expires_at, created_at, resolved_by, resolved_at)
+                 VALUES (?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?)`,
+                [requestId, targetUser.id, targetUser.username, resetCode, expiresAt, now, req.user.id, now]
+            );
+        }
+
+        return res.status(200).json({
+            message: `Reset code generated for ${targetUser.username}`,
+            mode: 'code',
+            requestId,
+            resetCode,
+            expiresAt,
+            userId: targetUser.id,
+            username: targetUser.username
+        });
+    } catch (error) {
+        console.error('Error resetting member password:', error);
+        return res.status(500).json({ error: 'Failed to reset member password' });
+    }
+});
+
+/**
+ * Strict middleware ensuring caller is SUPER_ADMIN, group owner/creator, or active group ADMIN
+ */
+async function requireGroupAdmin(req, res, next) {
+    try {
+        const groupId = req.params.groupId || req.params.id;
+        const group = await get(
+            'SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0',
+            [groupId, groupId]
+        );
+        if (!group) {
+            return res.status(404).json({ error: 'Group not found' });
+        }
+        const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
+        const isOwner = group.owner_user_id === req.user?.id || group.created_by === req.user?.id;
+        const membership = await get(
+            'SELECT role FROM group_members WHERE user_id = ? AND group_id = ? AND COALESCE(is_deleted, 0) = 0',
+            [req.user?.id, group.id]
+        );
+        const isAdmin = isSuperAdmin || isOwner || Boolean(membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN'));
+        if (!isAdmin) {
+            return res.status(403).json({ error: 'Permission denied: group admin privileges required' });
+        }
+        req.group = group;
+        next();
+    } catch (err) {
+        console.error('Error in requireGroupAdmin:', err);
+        return res.status(500).json({ error: 'Failed to verify group admin permissions' });
+    }
+}
+
+/**
+ * DELETE /api/groups/:groupId/members/:userId
+ * Soft-remove a member from a group ONLY if their exact current net balance is $0 (abs <= 0.005).
+ * Never deletes or mutates historical players, buy_ins, exit_records, or payments.
+ */
+router.delete('/:groupId/members/:userId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const targetUserId = req.params.userId;
+
+        if (targetUserId === group.owner_user_id || targetUserId === group.created_by) {
+            return res.status(400).json({ error: 'Cannot remove the group owner/creator.' });
+        }
+
+        const membership = await get(
+            'SELECT * FROM group_members WHERE group_id = ? AND user_id = ? AND COALESCE(is_deleted, 0) = 0',
+            [group.id, targetUserId]
+        );
+        if (!membership) {
+            return res.status(404).json({ error: 'Active group member not found' });
+        }
+
+        // Compute exact current net balance across all non-deleted tables & payments in this group
+        const allBalances = await calculateGroupBalances(group.id, null, { includeRemoved: true });
+        const targetBalanceRow = allBalances.find(b => b.userId && String(b.userId) === String(targetUserId));
+        const netBalance = targetBalanceRow ? Number(targetBalanceRow.balance) || 0 : 0;
+
+        if (Math.abs(netBalance) > 0.005) {
+            return res.status(400).json({
+                error: 'unsettled_balance',
+                balance: netBalance,
+                message: 'Cannot remove member until their balance is settled ($0).'
+            });
+        }
+
+        const now = Date.now();
+        await run(
+            `UPDATE group_members
+             SET is_deleted = 1, removed_at = ?, removed_by = ?
+             WHERE group_id = ? AND user_id = ?`,
+            [now, req.user.id, group.id, targetUserId]
+        );
+
+        emitToGroup(group.id, 'group_updated', { groupId: group.id });
+        return res.status(200).json({
+            message: 'Member removed from group',
+            userId: targetUserId,
+            groupId: group.id,
+            removedAt: now
+        });
+    } catch (error) {
+        console.error('Error soft-removing group member:', error);
+        return res.status(500).json({ error: 'Failed to remove group member' });
+    }
+});
+
+/**
+ * PUT /api/groups/:groupId/members/:userId/role
+ * Promote/demote a group member between ADMIN and MEMBER (owner protected)
+ */
+router.put('/:groupId/members/:userId/role', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const targetUserId = req.params.userId;
+        const { role } = req.body || {};
+        if (!['ADMIN', 'MEMBER'].includes(role)) {
+            return res.status(400).json({ error: 'Role must be ADMIN or MEMBER' });
+        }
+        if ((targetUserId === group.owner_user_id || targetUserId === group.created_by) && role !== 'ADMIN') {
+            return res.status(400).json({ error: 'Cannot demote the group owner/creator' });
+        }
+        const membership = await get(
+            'SELECT * FROM group_members WHERE group_id = ? AND user_id = ? AND COALESCE(is_deleted, 0) = 0',
+            [group.id, targetUserId]
+        );
+        if (!membership) {
+            return res.status(404).json({ error: 'Active group member not found' });
+        }
+        await run(
+            'UPDATE group_members SET role = ? WHERE group_id = ? AND user_id = ?',
+            [role, group.id, targetUserId]
+        );
+        emitToGroup(group.id, 'group_updated', { groupId: group.id });
+        return res.status(200).json({ message: 'Member role updated', userId: targetUserId, role });
+    } catch (error) {
+        console.error('Error updating group member role:', error);
+        return res.status(500).json({ error: 'Failed to update member role' });
+    }
+});
+
+/**
+ * GET /api/groups/:groupId/admin/overview
+ * Group-scoped admin overview: active members (with exact balances & roles), all tables, recent payments, password resets
+ */
+router.get('/:groupId/admin/overview', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const now = Date.now();
+
+        const [memberRows, balances, tableRows, paymentRows, resetRows] = await Promise.all([
+            all(
+                `SELECT u.id AS user_id, u.username, u.display_name, u.avatar_id, gm.role AS group_role, gm.joined_at
+                 FROM group_members gm
+                 JOIN users u ON u.id = gm.user_id
+                 WHERE gm.group_id = ? AND COALESCE(gm.is_deleted, 0) = 0`,
+                [group.id]
+            ),
+            calculateGroupBalances(group.id, null, { includeRemoved: false }),
+            all(
+                `SELECT t.id, t.name, t.status, t.code, t.chip_value, t.entry_fee, t.created_at, t.closed_at,
+                        (SELECT COUNT(*) FROM players p WHERE p.table_id = t.id AND p.is_deleted = 0) AS player_count,
+                        COALESCE((SELECT SUM(b.amount) FROM buy_ins b WHERE b.table_id = t.id AND b.is_deleted = 0), 0) AS total_buy_ins,
+                        COALESCE((SELECT SUM(e.amount) FROM exit_records e WHERE e.table_id = t.id AND e.is_deleted = 0), 0) AS total_exits
+                 FROM tables t
+                 WHERE t.group_id = ? AND t.is_deleted = 0
+                 ORDER BY t.created_at DESC`,
+                [group.id]
+            ),
+            all(
+                `SELECT id, from_player, to_player, amount, created_at
+                 FROM payments
+                 WHERE group_id = ? AND is_deleted = 0
+                 ORDER BY created_at DESC LIMIT 50`,
+                [group.id]
+            ),
+            all(
+                `SELECT pr.id, pr.user_id, pr.username, u.display_name, u.avatar_id,
+                        pr.reset_code, pr.status, pr.expires_at, pr.created_at
+                 FROM password_reset_requests pr
+                 JOIN users u ON u.id = pr.user_id
+                 WHERE pr.status IN ('PENDING', 'APPROVED')
+                   AND (pr.expires_at IS NULL OR pr.expires_at >= ?)
+                   AND pr.user_id IN (SELECT user_id FROM group_members WHERE group_id = ? AND COALESCE(is_deleted, 0) = 0)
+                 ORDER BY pr.created_at DESC`,
+                [now, group.id]
+            )
+        ]);
+
+        const balanceByUserId = new Map();
+        for (const b of balances) {
+            if (b.userId) balanceByUserId.set(String(b.userId), Number(b.balance) || 0);
+        }
+
+        const members = memberRows
+            .map(m => {
+                const displayName = (m.display_name && m.display_name.trim()) || m.username;
+                const isOwner = m.user_id === group.owner_user_id || m.user_id === group.created_by;
+                const role = isOwner ? 'ADMIN' : (m.group_role === 'ADMIN' || m.group_role === 'SUPER_ADMIN' ? 'ADMIN' : 'MEMBER');
+                return {
+                    userId: m.user_id,
+                    username: m.username,
+                    displayName,
+                    avatarId: m.avatar_id || null,
+                    role,
+                    isOwner,
+                    balance: balanceByUserId.get(String(m.user_id)) || 0,
+                    joinedAt: m.joined_at
+                };
+            })
+            .sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: 'base' }));
+
+        return res.status(200).json({
+            groupId: group.id,
+            groupName: group.name,
+            members,
+            tables: tableRows.map(t => ({
+                id: t.id,
+                name: t.name,
+                status: t.status,
+                code: t.code,
+                chipValue: t.chip_value,
+                entryFee: t.entry_fee,
+                playerCount: Number(t.player_count) || 0,
+                totalBuyIns: Number(t.total_buy_ins) || 0,
+                totalExits: Number(t.total_exits) || 0,
+                createdAt: t.created_at,
+                closedAt: t.closed_at
+            })),
+            payments: paymentRows.map(p => ({
+                id: p.id,
+                fromPlayer: p.from_player,
+                toPlayer: p.to_player,
+                amount: Number(p.amount) || 0,
+                createdAt: p.created_at
+            })),
+            passwordResets: resetRows.map(r => ({
+                id: r.id,
+                userId: r.user_id,
+                username: r.username,
+                displayName: (r.display_name && r.display_name.trim()) || r.username,
+                avatarId: r.avatar_id || null,
+                resetCode: r.reset_code || null,
+                status: r.status,
+                expiresAt: r.expires_at,
+                createdAt: r.created_at
+            }))
+        });
+    } catch (error) {
+        console.error('Error fetching group admin overview:', error);
+        return res.status(500).json({ error: 'Failed to load group admin overview' });
+    }
+});
+
+/**
+ * GET /api/groups/:groupId/admin/tables/:tableId
+ * Full table detail (ACTIVE or CLOSED) with players, buyIns, exits for group admin correction
+ */
+router.get('/:groupId/admin/tables/:tableId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const tableId = req.params.tableId;
+        const table = await get(
+            'SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0',
+            [tableId, group.id]
+        );
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const [rawPlayers, rawBuyIns, rawExits] = await Promise.all([
+            all(
+                `SELECT p.id, p.user_id, p.name, p.status, p.entry_fee_paid, u.username, u.display_name, u.avatar_id
+                 FROM players p
+                 LEFT JOIN users u ON p.user_id = u.id
+                 WHERE p.table_id = ? AND p.is_deleted = 0
+                 ORDER BY p.created_at ASC`,
+                [table.id]
+            ),
+            all(
+                `SELECT b.id, b.player_id, b.amount, b.note, b.created_at, p.name AS player_name
+                 FROM buy_ins b
+                 JOIN players p ON p.id = b.player_id
+                 WHERE b.table_id = ? AND b.is_deleted = 0
+                 ORDER BY b.created_at DESC`,
+                [table.id]
+            ),
+            all(
+                `SELECT e.id, e.player_id, e.amount, e.note, e.created_at, p.name AS player_name
+                 FROM exit_records e
+                 JOIN players p ON p.id = e.player_id
+                 WHERE e.table_id = ? AND e.is_deleted = 0
+                 ORDER BY e.created_at DESC`,
+                [table.id]
+            )
+        ]);
+
+        return res.status(200).json({
+            table: {
+                id: table.id,
+                name: table.name,
+                status: table.status,
+                createdAt: table.created_at,
+                closedAt: table.closed_at
+            },
+            players: rawPlayers.map(p => ({
+                id: p.id,
+                userId: p.user_id || null,
+                name: (p.display_name && p.display_name.trim()) || p.username || p.name,
+                username: p.username || null,
+                avatarId: p.avatar_id || null,
+                status: p.status,
+                entryFeePaid: Boolean(p.entry_fee_paid)
+            })),
+            buyIns: rawBuyIns.map(b => ({
+                id: b.id,
+                playerId: b.player_id,
+                playerName: b.player_name,
+                amount: Number(b.amount) || 0,
+                note: b.note || '',
+                createdAt: b.created_at
+            })),
+            exits: rawExits.map(e => ({
+                id: e.id,
+                playerId: e.player_id,
+                playerName: e.player_name,
+                amount: Number(e.amount) || 0,
+                note: e.note || '',
+                createdAt: e.created_at
+            }))
+        });
+    } catch (error) {
+        console.error('Error loading admin table detail:', error);
+        return res.status(500).json({ error: 'Failed to load table detail' });
+    }
+});
+
+const broadcastAdminTableCorrection = (groupId, tableId) => {
+    emitToTable(tableId, 'table_updated', { tableId });
+    emitToGroup(groupId, 'table_updated', { tableId });
+    emitToGroup(groupId, 'group_updated', { groupId });
+    emitToGroup(groupId, 'settlement_done', { groupId });
+};
+
+/**
+ * PUT /api/groups/:groupId/admin/tables/:tableId/status
+ * Reopen, close, or soft-delete a table in the group
+ */
+router.put('/:groupId/admin/tables/:tableId/status', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const tableId = req.params.tableId;
+        const { status, isDeleted } = req.body || {};
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const now = Date.now();
+        if (isDeleted === true || isDeleted === 1) {
+            await run('UPDATE tables SET is_deleted = 1, updated_at = ? WHERE id = ?', [now, table.id]);
+            broadcastAdminTableCorrection(group.id, table.id);
+            return res.status(200).json({ message: 'Table deleted', tableId: table.id });
+        }
+
+        if (!['ACTIVE', 'CLOSED'].includes(status)) {
+            return res.status(400).json({ error: 'Status must be ACTIVE or CLOSED' });
+        }
+        const closedAt = status === 'CLOSED' ? (table.closed_at || now) : null;
+        await run('UPDATE tables SET status = ?, closed_at = ?, updated_at = ? WHERE id = ?', [status, closedAt, now, table.id]);
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(200).json({ message: `Table status set to ${status}`, tableId: table.id, status });
+    } catch (error) {
+        console.error('Error updating table status:', error);
+        return res.status(500).json({ error: 'Failed to update table status' });
+    }
+});
+
+/**
+ * Admin table players: POST / DELETE (works even on CLOSED tables)
+ */
+router.post('/:groupId/admin/tables/:tableId/players', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const tableId = req.params.tableId;
+        const { name, userId } = req.body || {};
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        let resolvedName = (name || '').trim();
+        let resolvedUserId = userId || null;
+        if (resolvedUserId) {
+            const u = await get('SELECT id, username, display_name FROM users WHERE id = ?', [resolvedUserId]);
+            if (u) {
+                resolvedName = (u.display_name && u.display_name.trim()) || u.username || resolvedName;
+            }
+        }
+        if (!resolvedName) return res.status(400).json({ error: 'Player name is required' });
+
+        const now = Date.now();
+        const pid = crypto.randomUUID();
+        await run(
+            `INSERT INTO players (id, table_id, user_id, name, status, created_at, server_id, updated_at, is_synced, is_deleted)
+             VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 1, 0)`,
+            [pid, table.id, resolvedUserId, resolvedName, now, pid, now]
+        );
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(201).json({ message: 'Player added', id: pid, name: resolvedName, userId: resolvedUserId });
+    } catch (error) {
+        console.error('Error adding admin table player:', error);
+        return res.status(500).json({ error: 'Failed to add player' });
+    }
+});
+
+router.delete('/:groupId/admin/tables/:tableId/players/:playerId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const { tableId, playerId } = req.params;
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const now = Date.now();
+        await run('UPDATE buy_ins SET is_deleted = 1, updated_at = ? WHERE table_id = ? AND player_id = ?', [now, table.id, playerId]);
+        await run('UPDATE exit_records SET is_deleted = 1, updated_at = ? WHERE table_id = ? AND player_id = ?', [now, table.id, playerId]);
+        await run('UPDATE players SET is_deleted = 1, updated_at = ? WHERE id = ? AND table_id = ?', [now, playerId, table.id]);
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(200).json({ message: 'Player removed from table', playerId });
+    } catch (error) {
+        console.error('Error deleting admin table player:', error);
+        return res.status(500).json({ error: 'Failed to delete player' });
+    }
+});
+
+/**
+ * Admin table buy-ins: POST / PUT / DELETE (works even on CLOSED tables)
+ */
+router.post('/:groupId/admin/tables/:tableId/buy-ins', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const tableId = req.params.tableId;
+        const { playerId, amount, note } = req.body || {};
+        const numAmount = Number(amount);
+        if (!playerId || isNaN(numAmount) || numAmount < 0) {
+            return res.status(400).json({ error: 'Valid playerId and non-negative amount are required' });
+        }
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const now = Date.now();
+        const bid = crypto.randomUUID();
+        await run(
+            `INSERT INTO buy_ins (id, table_id, player_id, amount, note, actor_user_id, created_at, server_id, updated_at, is_synced, is_deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+            [bid, table.id, playerId, numAmount, note ? String(note).trim() : null, req.user.id, now, bid, now]
+        );
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(201).json({ message: 'Buy-in added', id: bid, amount: numAmount });
+    } catch (error) {
+        console.error('Error adding admin buy-in:', error);
+        return res.status(500).json({ error: 'Failed to add buy-in' });
+    }
+});
+
+router.put('/:groupId/admin/tables/:tableId/buy-ins/:buyInId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const { tableId, buyInId } = req.params;
+        const { amount, note } = req.body || {};
+        const numAmount = Number(amount);
+        if (isNaN(numAmount) || numAmount < 0) {
+            return res.status(400).json({ error: 'Valid non-negative amount is required' });
+        }
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const existing = await get('SELECT * FROM buy_ins WHERE id = ? AND table_id = ? AND is_deleted = 0', [buyInId, table.id]);
+        if (!existing) return res.status(404).json({ error: 'Buy-in not found' });
+
+        const now = Date.now();
+        const updatedNote = note !== undefined ? (note ? String(note).trim() : null) : existing.note;
+        await run('UPDATE buy_ins SET amount = ?, note = ?, updated_at = ? WHERE id = ?', [numAmount, updatedNote, now, existing.id]);
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(200).json({ message: 'Buy-in updated', id: existing.id, amount: numAmount, note: updatedNote });
+    } catch (error) {
+        console.error('Error updating admin buy-in:', error);
+        return res.status(500).json({ error: 'Failed to update buy-in' });
+    }
+});
+
+router.delete('/:groupId/admin/tables/:tableId/buy-ins/:buyInId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const { tableId, buyInId } = req.params;
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        await run('UPDATE buy_ins SET is_deleted = 1, updated_at = ? WHERE id = ? AND table_id = ?', [Date.now(), buyInId, table.id]);
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(200).json({ message: 'Buy-in deleted', id: buyInId });
+    } catch (error) {
+        console.error('Error deleting admin buy-in:', error);
+        return res.status(500).json({ error: 'Failed to delete buy-in' });
+    }
+});
+
+/**
+ * Admin table exits: POST / PUT / DELETE (works even on CLOSED tables)
+ */
+router.post('/:groupId/admin/tables/:tableId/exits', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const tableId = req.params.tableId;
+        const { playerId, amount, note } = req.body || {};
+        const numAmount = Number(amount);
+        if (!playerId || isNaN(numAmount) || numAmount < 0) {
+            return res.status(400).json({ error: 'Valid playerId and non-negative amount are required' });
+        }
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const now = Date.now();
+        const eid = crypto.randomUUID();
+        await run(
+            `INSERT INTO exit_records (id, table_id, player_id, amount, note, actor_user_id, created_at, server_id, updated_at, is_synced, is_deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+            [eid, table.id, playerId, numAmount, note ? String(note).trim() : null, req.user.id, now, eid, now]
+        );
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(201).json({ message: 'Exit added', id: eid, amount: numAmount });
+    } catch (error) {
+        console.error('Error adding admin exit:', error);
+        return res.status(500).json({ error: 'Failed to add exit' });
+    }
+});
+
+router.put('/:groupId/admin/tables/:tableId/exits/:exitId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const { tableId, exitId } = req.params;
+        const { amount, note } = req.body || {};
+        const numAmount = Number(amount);
+        if (isNaN(numAmount) || numAmount < 0) {
+            return res.status(400).json({ error: 'Valid non-negative amount is required' });
+        }
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        const existing = await get('SELECT * FROM exit_records WHERE id = ? AND table_id = ? AND is_deleted = 0', [exitId, table.id]);
+        if (!existing) return res.status(404).json({ error: 'Exit record not found' });
+
+        const now = Date.now();
+        const updatedNote = note !== undefined ? (note ? String(note).trim() : null) : existing.note;
+        await run('UPDATE exit_records SET amount = ?, note = ?, updated_at = ? WHERE id = ?', [numAmount, updatedNote, now, existing.id]);
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(200).json({ message: 'Exit updated', id: existing.id, amount: numAmount, note: updatedNote });
+    } catch (error) {
+        console.error('Error updating admin exit:', error);
+        return res.status(500).json({ error: 'Failed to update exit' });
+    }
+});
+
+router.delete('/:groupId/admin/tables/:tableId/exits/:exitId', authenticateToken, requireGroupAdmin, async (req, res) => {
+    try {
+        const group = req.group;
+        const { tableId, exitId } = req.params;
+        const table = await get('SELECT * FROM tables WHERE id = ? AND group_id = ? AND is_deleted = 0', [tableId, group.id]);
+        if (!table) return res.status(404).json({ error: 'Table not found in this group' });
+
+        await run('UPDATE exit_records SET is_deleted = 1, updated_at = ? WHERE id = ? AND table_id = ?', [Date.now(), exitId, table.id]);
+        broadcastAdminTableCorrection(group.id, table.id);
+        return res.status(200).json({ message: 'Exit deleted', id: exitId });
+    } catch (error) {
+        console.error('Error deleting admin exit:', error);
+        return res.status(500).json({ error: 'Failed to delete exit' });
+    }
+});
+
+router.computeSettlementPlan = computeSettlementPlan;
 
 module.exports = router;

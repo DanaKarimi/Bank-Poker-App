@@ -7,21 +7,27 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateContentSize
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
@@ -37,12 +43,15 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bankpoker.app.data.local.entity.GroupBalance
 import com.bankpoker.app.data.local.entity.Payment
 import com.bankpoker.app.data.local.entity.PokerTable
+import com.bankpoker.app.data.remote.dto.GroupTableItem
+import com.bankpoker.app.data.remote.dto.toPokerTable
 import com.bankpoker.app.ui.components.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -74,6 +83,7 @@ fun GroupDetailScreen(
     val context = LocalContext.current
     val group by viewModel.group.collectAsState(initial = null)
     val tables by viewModel.tables.collectAsState(initial = emptyList())
+    val groupTables by viewModel.groupTables.collectAsState(initial = emptyList())
     val rawBalances by viewModel.balances.collectAsState(initial = emptyList())
     val balances = remember(rawBalances) {
         rawBalances
@@ -86,10 +96,18 @@ fun GroupDetailScreen(
             .sortedBy { it.balance }
     }
 
+    val serverSettlement by viewModel.serverSettlement.collectAsState()
+
     var showCreateTableSheet by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    var showPasswordResetsDialog by remember { mutableStateOf(false) }
+    val passwordResetRequests by viewModel.passwordResetRequests.collectAsState()
+    val leaderboardData by viewModel.leaderboard.collectAsState()
+    val isLoadingLeaderboard by viewModel.isLoadingLeaderboard.collectAsState()
+    val isGroupAdmin by viewModel.isGroupAdmin.collectAsState()
+    var showGroupAdminDialog by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableIntStateOf(0) }
 
     var selectedTableForAction by remember { mutableStateOf<PokerTable?>(null) }
@@ -97,28 +115,51 @@ fun GroupDetailScreen(
     var selectedTableForDelete by remember { mutableStateOf<PokerTable?>(null) }
     var tableDeleteDetails by remember { mutableStateOf(Pair(0, 0)) }
     val coroutineScope = rememberCoroutineScope()
+    val isOffline by viewModel.isOffline.collectAsState()
 
-    var showConvertConfirmDialog by remember { mutableStateOf(false) }
-    var showConvertSuccessDialog by remember { mutableStateOf(false) }
-    var convertedInviteCode by remember { mutableStateOf("") }
-    val isConverting by viewModel.isConverting.collectAsState()
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
+    val socketManager = remember { com.bankpoker.app.data.remote.SocketManager.getInstance(context) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(selectedTab, balances, group?.mode, group?.serverId) {
-        val currentGroup = group
-        if (currentGroup?.mode == "ONLINE") {
-            val sId = currentGroup.serverId ?: currentGroup.id
-            android.util.Log.d("SettlementSync", "Stats tab opened, forcing sync for group: $sId")
-            viewModel.syncSettlementToServer()
-            viewModel.syncGroupStatsToServer()
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.scheduleGroupRefresh(includeLeaderboard = selectedTab == 3, delayMs = 200L)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
-    LaunchedEffect(group?.id, group?.mode, group?.inviteCode) {
-        val currentGroup = group
-        if (currentGroup?.mode == "ONLINE" && !currentGroup.inviteCode.isNullOrBlank()) {
-            viewModel.syncInviteCodeToServer(currentGroup.inviteCode)
+    LaunchedEffect(socketManager, group?.id, group?.serverId) {
+        val sId = group?.serverId ?: group?.id
+        if (!sId.isNullOrBlank()) {
+            socketManager.joinGroup(sId)
         }
+        socketManager.events.collect { event ->
+            when (event.event) {
+                "entry_fee_updated" -> {
+                    val eventGroupId = event.payload?.optString("groupId", "")
+                    if (eventGroupId.isNullOrEmpty() || eventGroupId == sId || eventGroupId == group?.id) {
+                        viewModel.handleEntryFeeUpdated(event.payload)
+                    }
+                }
+                "settlement_done", "payment_created", "payment_updated", "payment_deleted",
+                "buyin_recorded", "buyin_updated", "exit_recorded", "exit_updated",
+                "group_updated", "table_closed", "table_created", "table_updated", "table_published" -> {
+                    val eventGroupId = event.payload?.optString("groupId", "")
+                    if (eventGroupId.isNullOrEmpty() || eventGroupId == sId || eventGroupId == group?.id) {
+                        viewModel.scheduleGroupRefresh(includeLeaderboard = selectedTab == 3)
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(selectedTab, group?.id, group?.serverId) {
+        viewModel.scheduleGroupRefresh(includeLeaderboard = selectedTab == 3, delayMs = 150L)
     }
 
     Scaffold(
@@ -154,20 +195,6 @@ fun GroupDetailScreen(
                     }
                 },
                 actions = {
-                    if (onNavigateToRequests != null && group?.mode == "ONLINE") {
-                        IconButton(onClick = {
-                            group?.let { g ->
-                                onNavigateToRequests(g.id, g.name)
-                            }
-                        }) {
-                            Icon(
-                                imageVector = Icons.Default.Notifications,
-                                contentDescription = "Pending Requests",
-                                tint = Color(0xFFFFB300)
-                            )
-                        }
-                    }
-
                     IconButton(onClick = onNavigateToHistory) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.List,
@@ -177,7 +204,11 @@ fun GroupDetailScreen(
                     }
 
                     IconButton(onClick = {
-                        val shareSettlements = calculateGroupSettlement(balances)
+                        val shareSettlements = if (group?.mode == "ONLINE" && serverSettlement.isNotEmpty()) {
+                            serverSettlement
+                        } else {
+                            calculateGroupSettlement(balances)
+                        }
                         val text = buildGroupShareResultsText(
                             groupName = group?.name ?: "Group",
                             balances = balances,
@@ -206,34 +237,19 @@ fun GroupDetailScreen(
                         onDismissRequest = { showMenu = false },
                         modifier = Modifier.background(FeltCard)
                     ) {
-                        if (group?.mode == "OFFLINE") {
+                        if (isGroupAdmin) {
                             DropdownMenuItem(
-                                text = { Text("Convert to Online Group", color = Gold) },
+                                text = { Text("Group Admin Panel", color = Gold, fontWeight = FontWeight.Bold) },
                                 onClick = {
                                     showMenu = false
-                                    showConvertConfirmDialog = true
+                                    viewModel.fetchAdminOverview()
+                                    showGroupAdminDialog = true
                                 },
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Default.Refresh,
+                                        imageVector = Icons.Default.Lock,
                                         contentDescription = null,
                                         tint = Gold
-                                    )
-                                }
-                            )
-                        }
-                        if (onNavigateToRequests != null && group?.mode == "ONLINE") {
-                            DropdownMenuItem(
-                                text = { Text("Pending Requests", color = Cream) },
-                                onClick = {
-                                    showMenu = false
-                                    group?.let { g -> onNavigateToRequests(g.id, g.name) }
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Notifications,
-                                        contentDescription = null,
-                                        tint = Color(0xFFFFB300)
                                     )
                                 }
                             )
@@ -307,6 +323,8 @@ fun GroupDetailScreen(
             Column(
                 modifier = Modifier.fillMaxSize()
             ) {
+                com.bankpoker.app.ui.components.OfflineSyncBanner(forceOffline = isOffline)
+
                 // Tab row
                 Row(
                     modifier = Modifier
@@ -332,6 +350,15 @@ fun GroupDetailScreen(
                         onClick = { selectedTab = 2 },
                         modifier = Modifier.weight(1f)
                     )
+                    TabButton(
+                        text = "RANK",
+                        selected = selectedTab == 3,
+                        onClick = {
+                            selectedTab = 3
+                            viewModel.fetchLeaderboard()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
 
                 AnimatedContent(
@@ -344,22 +371,35 @@ fun GroupDetailScreen(
                 ) { page ->
                     when (page) {
                         0 -> TablesTab(
-                            tables = tables,
+                            tables = groupTables,
                             onTableClick = onTableClick,
-                            onTableLongClick = { table -> selectedTableForAction = table }
+                            onTableLongClick = { tableItem -> selectedTableForAction = tableItem.toPokerTable() }
                         )
-                        1 -> BalancesTab(balances = balances)
-                        2 -> GroupStatsTab(
-                            tables = tables,
+                        1 -> BalancesTab(
                             balances = balances,
+                            isOffline = isOffline,
+                            onPlayerClick = onPlayerClick
+                        )
+                        2 -> GroupStatsTab(
+                            tables = if (groupTables.isNotEmpty()) groupTables.map { it.toPokerTable() } else tables,
+                            balances = balances,
+                            serverSettlement = serverSettlement,
+                            isOnline = true,
                             onRecordManualPayment = { payer, receiver, amount ->
                                 viewModel.recordManualPayment(payer, receiver, amount)
                             },
-                            onMarkPaid = { from, to, amount ->
-                                viewModel.recordPayment(from, to, amount)
+                            onMarkPaid = { settlement ->
+                                viewModel.toggleSettlementPaid(settlement)
+                            },
+                            onRegenerateSettlement = {
+                                viewModel.regenerateSettlement()
                             },
                             onNavigateToHistory = onNavigateToHistory,
                             onPlayerClick = onPlayerClick
+                        )
+                        3 -> LeaderboardSection(
+                            data = leaderboardData,
+                            isLoading = isLoadingLeaderboard
                         )
                     }
                 }
@@ -388,6 +428,176 @@ fun GroupDetailScreen(
         )
     }
 
+    if (showGroupAdminDialog && isGroupAdmin) {
+        GroupAdminDialog(
+            viewModel = viewModel,
+            groupName = group?.name ?: "Group",
+            onDismiss = { showGroupAdminDialog = false }
+        )
+    }
+
+    if (showPasswordResetsDialog) {
+        var selectedResetUser by remember { mutableStateOf<com.bankpoker.app.data.remote.dto.PasswordResetRequestDto?>(null) }
+        var tempPassInput by remember { mutableStateOf("") }
+        var generatedCodeText by remember { mutableStateOf<String?>(null) }
+        var statusFeedback by remember { mutableStateOf<String?>(null) }
+        var isResetting by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { showPasswordResetsDialog = false },
+            containerColor = FeltCard,
+            title = {
+                Text(
+                    text = if (selectedResetUser == null) "Password Reset Requests" else "Reset: ${selectedResetUser!!.username}",
+                    color = Gold,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (selectedResetUser == null) {
+                        if (passwordResetRequests.isEmpty()) {
+                            Text(
+                                text = "No pending password reset requests in this group.",
+                                color = Cream.copy(alpha = 0.7f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        } else {
+                            passwordResetRequests.forEach { req ->
+                                Surface(
+                                    color = FeltBackground,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.35f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = req.displayName ?: req.username,
+                                                color = Cream,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = if (!req.resetCode.isNullOrBlank()) "Code: ${req.resetCode}" else "@${req.username} • Pending",
+                                                color = if (!req.resetCode.isNullOrBlank()) Gold else Cream.copy(alpha = 0.6f),
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                selectedResetUser = req
+                                                generatedCodeText = req.resetCode
+                                                tempPassInput = ""
+                                                statusFeedback = null
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Color.Black),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Reset", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val target = selectedResetUser!!
+                        if (!generatedCodeText.isNullOrBlank()) {
+                            Surface(
+                                color = FeltBackground,
+                                shape = RoundedCornerShape(10.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, Gold)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text("6-Char Reset Code (Valid 24h)", color = WinGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = generatedCodeText!!,
+                                        color = Gold,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.Black,
+                                        letterSpacing = 4.sp
+                                    )
+                                }
+                            }
+                        }
+                        if (statusFeedback != null) {
+                            Text(statusFeedback!!, color = Cream, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                isResetting = true
+                                statusFeedback = null
+                                viewModel.resetMemberPassword(target.userId, generateCode = true) { res ->
+                                    isResetting = false
+                                    if (res.isSuccess) {
+                                        generatedCodeText = res.getOrNull()?.resetCode
+                                        statusFeedback = "Share this code with ${target.username}."
+                                    } else {
+                                        statusFeedback = res.exceptionOrNull()?.message ?: "Failed to generate code"
+                                    }
+                                }
+                            },
+                            enabled = !isResetting,
+                            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Color.Black),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Generate 6-Char Reset Code", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedTextField(
+                            value = tempPassInput,
+                            onValueChange = { tempPassInput = it },
+                            label = { Text("Or set temp password (6+ chars)", color = Cream) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                isResetting = true
+                                statusFeedback = null
+                                viewModel.resetMemberPassword(target.userId, newPassword = tempPassInput, generateCode = false) { res ->
+                                    isResetting = false
+                                    if (res.isSuccess) {
+                                        statusFeedback = "Password updated for ${target.username}."
+                                        tempPassInput = ""
+                                    } else {
+                                        statusFeedback = res.exceptionOrNull()?.message ?: "Failed to update password"
+                                    }
+                                }
+                            },
+                            enabled = !isResetting && tempPassInput.length >= 6,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Set Temporary Password", color = Gold, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (selectedResetUser != null) {
+                            selectedResetUser = null
+                        } else {
+                            showPasswordResetsDialog = false
+                        }
+                    }
+                ) {
+                    Text(if (selectedResetUser != null) "Back" else "Close", color = Cream)
+                }
+            }
+        )
+    }
+
     if (showEditDialog) {
         EditGroupNameBottomSheet(
             currentName = group?.name ?: "",
@@ -402,7 +612,7 @@ fun GroupDetailScreen(
     if (showDeleteDialog) {
         DeleteGroupBottomSheet(
             groupName = group?.name ?: "Group",
-            tablesCount = tables.size,
+            tablesCount = if (groupTables.isNotEmpty()) groupTables.size else tables.size,
             playersCount = balances.size,
             onDismiss = { showDeleteDialog = false },
             onConfirm = {
@@ -413,135 +623,7 @@ fun GroupDetailScreen(
         )
     }
 
-    if (showConvertConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!isConverting) showConvertConfirmDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("♠", color = Gold, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Convert to Online", color = Cream, fontWeight = FontWeight.Bold)
-                }
-            },
-            text = {
-                Text(
-                    text = "This uploads all local tables, players, and transaction history to the cloud server and generates an invite code for your players.\n\nAre you sure you want to continue?",
-                    color = Cream.copy(alpha = 0.85f),
-                    fontSize = 14.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.convertGroupToOnline(
-                            onSuccess = { inviteCode ->
-                                showConvertConfirmDialog = false
-                                convertedInviteCode = inviteCode
-                                showConvertSuccessDialog = true
-                            },
-                            onError = { errorMsg ->
-                                Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
-                            }
-                        )
-                    },
-                    enabled = !isConverting,
-                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Color.Black)
-                ) {
-                    if (isConverting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            color = Color.Black,
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Syncing...", fontWeight = FontWeight.Bold)
-                    } else {
-                        Text("Convert", fontWeight = FontWeight.Bold)
-                    }
-                }
-            },
-            dismissButton = {
-                if (!isConverting) {
-                    TextButton(onClick = { showConvertConfirmDialog = false }) {
-                        Text("Cancel", color = Cream.copy(alpha = 0.7f))
-                    }
-                }
-            },
-            containerColor = FeltCard,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
 
-    if (showConvertSuccessDialog) {
-        AlertDialog(
-            onDismissRequest = { showConvertSuccessDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("🎉", fontSize = 22.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Group is Online!", color = Gold, fontWeight = FontWeight.Bold)
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = "Your group and history have been successfully synced to the cloud server.",
-                        color = Cream.copy(alpha = 0.85f),
-                        fontSize = 13.sp,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text(
-                        text = "INVITE CODE",
-                        color = Gold,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.5.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = FeltBackground),
-                        shape = RoundedCornerShape(12.dp),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.5f))
-                    ) {
-                        Text(
-                            text = convertedInviteCode,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp),
-                            color = Cream,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Black,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            letterSpacing = 4.sp
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(convertedInviteCode))
-                        Toast.makeText(context, "Invite code copied to clipboard!", Toast.LENGTH_SHORT).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Color.Black)
-                ) {
-                    Text("Copy Code", fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showConvertSuccessDialog = false }) {
-                    Text("Done", color = Cream)
-                }
-            },
-            containerColor = FeltCard,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
 
     selectedTableForAction?.let { table ->
         TableActionBottomSheet(
@@ -593,9 +675,9 @@ fun GroupDetailScreen(
 
 @Composable
 fun TablesTab(
-    tables: List<PokerTable>,
+    tables: List<GroupTableItem>,
     onTableClick: (String) -> Unit,
-    onTableLongClick: (PokerTable) -> Unit
+    onTableLongClick: (GroupTableItem) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     val filteredTables = remember(tables, searchQuery) {
@@ -702,7 +784,7 @@ fun TablesTab(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(filteredTables) { table ->
+                items(filteredTables, key = { it.id }) { table ->
                     TableCardSimple(
                         table = table,
                         onClick = { onTableClick(table.id) },
@@ -718,7 +800,7 @@ fun TablesTab(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TableCardSimple(
-    table: PokerTable,
+    table: GroupTableItem,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -730,6 +812,16 @@ fun TableCardSimple(
         animationSpec = tween(150),
         label = "tableCardScale"
     )
+
+    val isClosed = table.status == "CLOSED"
+    val formattedDate = remember(table.createdAt) {
+        try {
+            val sdf = java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.US)
+            "Created: ${sdf.format(java.util.Date(table.createdAt))}"
+        } catch (e: Exception) {
+            ""
+        }
+    }
 
     Card(
         modifier = Modifier
@@ -750,13 +842,13 @@ fun TableCardSimple(
             )
             .border(
                 width = 1.5.dp,
-                color = if (table.status == "ACTIVE") WinGreen.copy(alpha = 0.6f) else Gold.copy(alpha = 0.7f),
+                color = if (isClosed) Color(0xFF3F3F46).copy(alpha = 0.6f) else WinGreen.copy(alpha = 0.6f),
                 shape = RoundedCornerShape(20.dp)
             )
             .animateContentSize(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = FeltCard
+            containerColor = if (isClosed) Color(0xFF18181B).copy(alpha = 0.85f) else FeltCard
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
     ) {
@@ -768,69 +860,182 @@ fun TableCardSimple(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
                     Surface(
-                        color = Gold.copy(alpha = 0.2f),
+                        color = if (isClosed) Color(0xFF27272A) else Gold.copy(alpha = 0.2f),
                         shape = CircleShape,
                         modifier = Modifier.size(40.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = "♠",
-                                color = Gold,
+                                color = if (isClosed) Cream.copy(alpha = 0.4f) else Gold,
                                 fontSize = 22.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = table.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Cream,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Column {
+                        Text(
+                            text = table.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (isClosed) Cream.copy(alpha = 0.8f) else Cream,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (formattedDate.isNotBlank()) {
+                            Text(
+                                text = formattedDate,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Cream.copy(alpha = 0.5f),
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
                 }
+
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (table.hasEntryFee) {
-                        Surface(
-                            color = Gold.copy(alpha = 0.3f),
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Text(
-                                text = "ENTRY FEE",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Gold,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
+                    if (table.hasEntryFee && (table.entryFee ?: 0L) > 0) {
+                        if (table.myEntryFeePaid != null) {
+                            if (table.myEntryFeePaid == true) {
+                                Surface(
+                                    color = Color(0xFF064E3B),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.6f))
+                                ) {
+                                    Text(
+                                        text = "Entry Fee Paid ✓",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF6EE7B7),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            } else {
+                                Surface(
+                                    color = Color(0xFF450A0A),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f))
+                                ) {
+                                    Text(
+                                        text = "UNPAID",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFFCA5A5),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (table.isHostOrAdmin || table.canManage) {
+                            val paid = table.paidCount ?: 0
+                            val seated = table.seatedCount ?: table.playerCount
+                            val allPaid = paid >= seated && seated > 0
+                            val bgCol = if (allPaid) Color(0xFF064E3B) else Color(0xFF78350F)
+                            val textCol = if (allPaid) Color(0xFF6EE7B7) else Color(0xFFFDE68A)
+                            val borderCol = if (allPaid) Color(0xFF10B981).copy(alpha = 0.6f) else Color(0xFFF59E0B).copy(alpha = 0.6f)
 
+                            Surface(
+                                color = bgCol,
+                                shape = RoundedCornerShape(12.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, borderCol)
+                            ) {
+                                Text(
+                                    text = "PAID $paid/$seated",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = textCol,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                     }
                     StatusBadge(status = table.status)
                 }
             }
-            
-            if (table.chipValue != null) {
-                Spacer(modifier = Modifier.height(8.dp))
+
+            // Info row: Chip Value & Seated Players
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "Chip Value: $${table.chipValue}",
+                    text = if (table.chipValue != null && table.chipValue > 0) "$${table.chipValue} / chip" else "1:1 Standard",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Gold
+                    color = if (isClosed) Cream.copy(alpha = 0.6f) else Gold,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (table.playerCount > 0) {
+                    Text(
+                        text = "${table.playerCount} players seated",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Cream.copy(alpha = 0.7f)
+                    )
+                }
+            }
+
+            if (table.hasEntryFee && (table.entryFee ?: 0L) > 0) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Entry Fee: $${table.entryFee}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Gold.copy(alpha = 0.9f)
+                )
+            }
+
+            // Footer row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isClosed) "View Table Record" else "Enter Table Room",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isClosed) Cream.copy(alpha = 0.5f) else Gold,
+                    fontWeight = FontWeight.Bold
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = null,
+                    tint = if (isClosed) Cream.copy(alpha = 0.4f) else Gold,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
     }
 }
 
+fun formatGroupBalance(balance: Long): String {
+    val absFormatted = java.text.NumberFormat.getNumberInstance(java.util.Locale.US).format(kotlin.math.abs(balance))
+    return when {
+        balance > 0 -> "+$$absFormatted"
+        balance < 0 -> "-$$absFormatted"
+        else -> "$0"
+    }
+}
+
 @Composable
 fun BalancesTab(
-    balances: List<GroupBalance>
+    balances: List<GroupBalance>,
+    isOffline: Boolean = false,
+    onPlayerClick: ((String) -> Unit)? = null
 ) {
     if (balances.isEmpty()) {
         Column(
@@ -841,19 +1046,69 @@ fun BalancesTab(
                 .padding(24.dp)
         ) {
             Text(
-                text = "No balances yet",
+                text = "No player balances recorded in this group yet.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = Cream.copy(alpha = 0.6f)
             )
         }
     } else {
+        val sortedBalances = remember(balances) {
+            balances.sortedByDescending { it.balance }
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(balances) { balance ->
-                BalanceCard(balance = balance)
+            if (isOffline) {
+                item {
+                    Surface(
+                        color = Color(0xFFF59E0B).copy(alpha = 0.15f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Showing offline cached balances",
+                            color = Color(0xFFF59E0B),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "PLAYER BALANCES (${sortedBalances.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Gold,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        text = "Ranked by net results",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Cream.copy(alpha = 0.5f)
+                    )
+                }
+            }
+
+            itemsIndexed(sortedBalances) { index, balance ->
+                BalanceCard(
+                    balance = balance,
+                    rank = index + 1,
+                    onPlayerClick = onPlayerClick
+                )
             }
         }
     }
@@ -861,43 +1116,79 @@ fun BalancesTab(
 
 @Composable
 fun BalanceCard(
-    balance: GroupBalance
+    balance: GroupBalance,
+    rank: Int = 0,
+    onPlayerClick: ((String) -> Unit)? = null
 ) {
+    val isPositive = balance.balance > 0
+    val isNegative = balance.balance < 0
+    val balanceColor = when {
+        isPositive -> WinGreen
+        isNegative -> LoseRed
+        else -> Gold
+    }
+
+    val formattedBalance = formatGroupBalance(balance.balance)
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = 1.5.dp,
-                color = Gold.copy(alpha = 0.7f),
-                shape = RoundedCornerShape(20.dp)
+                width = 1.dp,
+                color = Gold.copy(alpha = 0.4f),
+                shape = RoundedCornerShape(16.dp)
             )
+            .clickable(enabled = onPlayerClick != null) {
+                onPlayerClick?.invoke(balance.playerName)
+            }
             .animateContentSize(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = FeltCard
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            UserBadge(
-                displayName = balance.playerName,
-                username = null,
-                avatarId = null,
-                avatarSize = 38.dp,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f, fill = false)
-            )
-            Text(
-                text = "$${balance.balance}",
-                style = MaterialTheme.typography.titleMedium,
-                color = if (balance.balance >= 0) WinGreen else LoseRed,
-                fontWeight = FontWeight.Bold
-            )
+            ) {
+                if (rank > 0) {
+                    com.bankpoker.app.ui.components.UnifiedRankBadge(rank = rank)
+                }
+                UserBadge(
+                    displayName = balance.playerName,
+                    username = null,
+                    avatarId = null,
+                    avatarSize = 38.dp
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.End
+            ) {
+                Text(
+                    text = formattedBalance,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = balanceColor,
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "NET BALANCE",
+                    fontSize = 9.sp,
+                    color = Cream.copy(alpha = 0.5f),
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.5.sp
+                )
+            }
         }
     }
 }
@@ -906,15 +1197,24 @@ fun BalanceCard(
 fun GroupStatsTab(
     tables: List<PokerTable>,
     balances: List<GroupBalance>,
+    serverSettlement: List<Settlement> = emptyList(),
+    isOnline: Boolean = false,
     onRecordManualPayment: (String, String, Long) -> Unit = { _, _, _ -> },
-    onMarkPaid: (String, String, Long) -> Unit,
+    onMarkPaid: (Settlement) -> Unit,
+    onRegenerateSettlement: () -> Unit = {},
     onNavigateToHistory: () -> Unit,
     onPlayerClick: ((String) -> Unit)? = null
 ) {
     val closedCount = tables.count { it.status == "CLOSED" }
     val biggestWinner = balances.maxByOrNull { it.balance }
     val biggestDebtor = balances.minByOrNull { it.balance }
-    val settlements = calculateGroupSettlement(balances)
+    val settlements = if (isOnline && serverSettlement.isNotEmpty()) {
+        serverSettlement
+    } else if (isOnline) {
+        serverSettlement
+    } else {
+        calculateGroupSettlement(balances)
+    }
 
     var showManualPaymentSheet by remember { mutableStateOf(false) }
 
@@ -993,8 +1293,9 @@ fun GroupStatsTab(
                             color = Gold,
                             letterSpacing = 1.sp
                         )
+                        val formattedWin = java.text.NumberFormat.getNumberInstance(java.util.Locale.US).format(biggestWinner.balance)
                         Text(
-                            text = "${biggestWinner.playerName}  +${biggestWinner.balance}",
+                            text = "${biggestWinner.playerName}  +$formattedWin",
                             style = MaterialTheme.typography.titleMedium,
                             color = WinGreen,
                             fontWeight = FontWeight.Bold
@@ -1031,8 +1332,9 @@ fun GroupStatsTab(
                             color = Gold,
                             letterSpacing = 1.sp
                         )
+                        val formattedDebt = java.text.NumberFormat.getNumberInstance(java.util.Locale.US).format(kotlin.math.abs(biggestDebtor.balance))
                         Text(
-                            text = "${biggestDebtor.playerName}  ${biggestDebtor.balance}",
+                            text = "${biggestDebtor.playerName}  -$formattedDebt",
                             style = MaterialTheme.typography.titleMedium,
                             color = LoseRed,
                             fontWeight = FontWeight.Bold
@@ -1069,29 +1371,45 @@ fun GroupStatsTab(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 2.sp
                         )
-                        Button(
-                            onClick = { showManualPaymentSheet = true },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Gold,
-                                contentColor = Color.Black
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = Color.Black
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Manual Payment",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.Black
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isOnline) {
+                                IconButton(
+                                    onClick = onRegenerateSettlement,
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Regenerate Settlement",
+                                        tint = Gold,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Button(
+                                onClick = { showManualPaymentSheet = true },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Gold,
+                                    contentColor = Color.Black
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = Color.Black
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Manual Payment",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.Black
+                                )
+                            }
                         }
                     }
 
@@ -1148,11 +1466,26 @@ fun GroupStatsTab(
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    TextButton(
-                                        onClick = { onMarkPaid(s.fromPlayer, s.toPlayer, s.amount) },
-                                        colors = ButtonDefaults.textButtonColors(contentColor = WinGreen)
-                                    ) {
-                                        Text("PAID ✓")
+                                    if (s.isPaid) {
+                                        TextButton(
+                                            onClick = { onMarkPaid(s) },
+                                            colors = ButtonDefaults.textButtonColors(contentColor = WinGreen)
+                                        ) {
+                                            Text("PAID ✓", fontWeight = FontWeight.Bold)
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = { onMarkPaid(s) },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Amber80.copy(alpha = 0.2f),
+                                                contentColor = Amber80
+                                            ),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(28.dp)
+                                        ) {
+                                            Text("MARK PAID", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                 }
                             }
@@ -1394,43 +1727,71 @@ fun ManualPaymentBottomSheet(
 }
 
 fun calculateGroupSettlement(balances: List<GroupBalance>): List<Settlement> {
+    data class Debtor(val name: String, var debt: Long)
+    data class Creditor(val name: String, var credit: Long)
 
-    val debtors = mutableListOf<Pair<String, Long>>()
-    val creditors = mutableListOf<Pair<String, Long>>()
-    
-    balances.forEach { balance ->
+    val debtors = mutableListOf<Debtor>()
+    val creditors = mutableListOf<Creditor>()
+
+    balances.forEach { b ->
         when {
-            balance.balance < 0 -> debtors.add(Pair(balance.playerName, -balance.balance))
-            balance.balance > 0 -> creditors.add(Pair(balance.playerName, balance.balance))
+            b.balance < 0 -> debtors.add(Debtor(b.playerName.trim(), -b.balance))
+            b.balance > 0 -> creditors.add(Creditor(b.playerName.trim(), b.balance))
         }
     }
-    
+
     val settlements = mutableListOf<Settlement>()
-    
-    var i = 0
-    var j = 0
-    
-    while (i < debtors.size && j < creditors.size) {
-        val debtor = debtors[i]
-        val creditor = creditors[j]
-        
-        val amount = minOf(debtor.second, creditor.second)
-        
-        settlements.add(
-            Settlement(
-                fromPlayer = debtor.first,
-                toPlayer = creditor.first,
-                amount = amount
-            )
-        )
-        
-        debtors[i] = Pair(debtor.first, debtor.second - amount)
-        creditors[j] = Pair(creditor.first, creditor.second - amount)
-        
-        if (debtors[i].second == 0L) i++
-        if (creditors[j].second == 0L) j++
+
+    while (debtors.isNotEmpty() && creditors.isNotEmpty()) {
+        debtors.sortByDescending { it.debt }
+        creditors.sortByDescending { it.credit }
+
+        // 1. Exact match
+        var matched = false
+        for (i in debtors.indices) {
+            val d = debtors[i]
+            val cIdx = creditors.indexOfFirst { it.credit == d.debt }
+            if (cIdx != -1) {
+                val c = creditors[cIdx]
+                settlements.add(Settlement(fromPlayer = d.name, toPlayer = c.name, amount = d.debt))
+                debtors.removeAt(i)
+                creditors.removeAt(cIdx)
+                matched = true
+                break
+            }
+        }
+        if (matched) continue
+
+        // 2. Debt absorption (never split debt while any single creditor can absorb it fully)
+        var absorbed = false
+        for (i in debtors.indices) {
+            val d = debtors[i]
+            val cIdx = creditors.indexOfFirst { it.credit >= d.debt }
+            if (cIdx != -1) {
+                val c = creditors[cIdx]
+                settlements.add(Settlement(fromPlayer = d.name, toPlayer = c.name, amount = d.debt))
+                c.credit -= d.debt
+                debtors.removeAt(i)
+                if (c.credit == 0L) {
+                    creditors.removeAt(cIdx)
+                }
+                absorbed = true
+                break
+            }
+        }
+        if (absorbed) continue
+
+        // 3. Greedy max-max
+        val d = debtors.first()
+        val c = creditors.first()
+        val amount = minOf(d.debt, c.credit)
+        settlements.add(Settlement(fromPlayer = d.name, toPlayer = c.name, amount = amount))
+        d.debt -= amount
+        c.credit -= amount
+        if (d.debt == 0L) debtors.removeAt(0)
+        if (c.credit == 0L) creditors.removeAt(0)
     }
-    
+
     return settlements
 }
 
@@ -1460,7 +1821,7 @@ fun PaymentsTab(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(payments) { payment ->
+            items(payments, key = { it.id }) { payment ->
                 PaymentCard(payment = payment)
             }
         }
@@ -1931,8 +2292,7 @@ fun buildGroupShareResultsText(
         sb.appendLine("No player balances yet")
     } else {
         sorted.forEachIndexed { index, b ->
-            val sign = if (b.balance > 0) "+" else ""
-            sb.appendLine("${index + 1}. ${b.playerName}: $sign${b.balance}")
+            sb.appendLine("${index + 1}. ${b.playerName}: ${formatGroupBalance(b.balance)}")
         }
     }
     sb.appendLine("Settlement:")

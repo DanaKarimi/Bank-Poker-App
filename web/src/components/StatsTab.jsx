@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Trophy, TrendingDown, Layers, Users, CheckCircle2, Clock } from 'lucide-react';
-import { getGroupSettlementPlan, getGroupStats } from '../api';
+import { Trophy, TrendingDown, Layers, Users, CheckCircle2, Clock, RefreshCw } from 'lucide-react';
+import {
+  getGroupSettlement,
+  getGroupSettlementPlan,
+  getGroupStats,
+  recordGroupPayment,
+  toggleSettlementPaid,
+  regenerateSettlementPlan
+} from '../api';
+import { getSocket } from '../socket';
 
 const StatsTab = ({
   groupId = null,
@@ -10,16 +18,95 @@ const StatsTab = ({
   loading = false,
   onRefresh = null,
 }) => {
-  const [rows, setRows] = useState(settlement || []);
+  const deduplicateSettlement = (list) => {
+    if (!Array.isArray(list)) return [];
+    const map = new Map();
+    list.forEach((item) => {
+      const payer = (item.debtorName || item.payerName || item.fromPlayer || '').trim().toLowerCase();
+      const receiver = (item.creditorName || item.receiverName || item.toPlayer || '').trim().toLowerCase();
+      const key = item.id || `${payer}->${receiver}->${item.amount}`;
+      map.set(key, item);
+    });
+    return Array.from(map.values());
+  };
+
+  const [rows, setRows] = useState(() => deduplicateSettlement(settlement || []));
   const [fetchLoading, setFetchLoading] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [submittingKeys, setSubmittingKeys] = useState(new Set());
+
+  const handleTogglePaid = async (item) => {
+    const payer = item.debtorName || item.payerName || item.fromPlayer;
+    const receiver = item.creditorName || item.receiverName || item.toPlayer;
+    const key = item.id || `${payer}->${receiver}->${item.amount}`;
+    if (submittingKeys.has(key)) return; // Debounce rapid double-click
+
+    const nextPaid = !Boolean(item.isPaid || item.paid);
+    setSubmittingKeys((prev) => new Set(prev).add(key));
+    try {
+      if (groupId) {
+        if (item.id) {
+          await toggleSettlementPaid(groupId, item.id, nextPaid);
+        } else if (nextPaid) {
+          await recordGroupPayment(groupId, {
+            fromPlayer: payer,
+            toPlayer: receiver,
+            amount: Number(item.amount) || 0,
+          });
+        }
+      }
+      if (nextPaid) {
+        setRows((prev) =>
+          prev.filter((r) => {
+            const rPayer = r.debtorName || r.payerName || r.fromPlayer;
+            const rReceiver = r.creditorName || r.receiverName || r.toPlayer;
+            const rKey = r.id || `${rPayer}->${rReceiver}->${r.amount}`;
+            return rKey !== key;
+          })
+        );
+      } else {
+        setRows((prev) =>
+          prev.map((r) => {
+            const rPayer = r.debtorName || r.payerName || r.fromPlayer;
+            const rReceiver = r.creditorName || r.receiverName || r.toPlayer;
+            const rKey = r.id || `${rPayer}->${rReceiver}->${r.amount}`;
+            return rKey === key ? { ...r, paid: 0, isPaid: false } : r;
+          })
+        );
+      }
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      console.error('Failed to toggle settlement paid status:', err);
+    } finally {
+      setSubmittingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
+  const handleRegenerate = async () => {
+    if (!groupId || regenerating) return;
+    setRegenerating(true);
+    try {
+      const res = await regenerateSettlementPlan(groupId);
+      const list = res.data?.settlement || [];
+      setRows(deduplicateSettlement(list));
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      console.error('Failed to regenerate settlement plan:', err);
+    } finally {
+      setRegenerating(false);
+    }
+  };
 
   useEffect(() => {
-    setRows(settlement || []);
+    setRows(deduplicateSettlement(settlement || []));
   }, [settlement]);
 
   useEffect(() => {
     if (groupId) {
-      console.log("Fetching settlement for group:", groupId);
       setFetchLoading(true);
       Promise.allSettled([
         getGroupSettlementPlan(groupId),
@@ -27,8 +114,7 @@ const StatsTab = ({
       ]).then(([settleRes]) => {
         if (settleRes.status === 'fulfilled') {
           const list = settleRes.value.data?.settlement || [];
-          console.log("Received rows:", list.length);
-          setRows(list);
+          setRows(deduplicateSettlement(list));
         }
       }).catch((err) => {
         console.error("Failed to fetch settlement in StatsTab:", err);
@@ -36,9 +122,30 @@ const StatsTab = ({
         setFetchLoading(false);
       });
     }
-  }, [groupId]);
 
-  const activeSettlement = rows.length > 0 ? rows : settlement;
+    const socket = getSocket();
+    const handleSettlementDone = (payload) => {
+      if (groupId && (!payload?.groupId || payload.groupId === groupId)) {
+        getGroupSettlementPlan(groupId).then((res) => {
+          const list = res.data?.settlement || [];
+          setRows(deduplicateSettlement(list));
+        }).catch((err) => {
+          console.error("Failed to refresh settlement on settlement_done:", err);
+        });
+      }
+      if (onRefresh) onRefresh();
+    };
+
+    socket.on('settlement_done', handleSettlementDone);
+    return () => {
+      socket.off('settlement_done', handleSettlementDone);
+    };
+  }, [groupId, onRefresh]);
+
+  const activeSettlement = React.useMemo(() => {
+    const source = rows.length > 0 ? rows : settlement;
+    return deduplicateSettlement(source);
+  }, [rows, settlement]);
 
   if ((loading || fetchLoading) && !stats && activeSettlement.length === 0) {
     return (
@@ -144,9 +251,18 @@ const StatsTab = ({
               SETTLEMENT PLAN
             </h3>
           </div>
-          <span className="text-[10px] text-cream-text/50 uppercase font-semibold bg-felt-dark px-2.5 py-1 rounded-lg border border-gold-accent/20">
-            Read-Only
-          </span>
+          {groupId && (
+            <button
+              type="button"
+              disabled={regenerating}
+              onClick={handleRegenerate}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold rounded-lg border border-gold-accent/30 bg-felt-dark hover:bg-gold-accent/10 text-gold-accent transition cursor-pointer disabled:opacity-50"
+              title="Regenerate minimal settlement plan"
+            >
+              <RefreshCw className={`w-3 h-3 ${regenerating ? 'animate-spin' : ''}`} />
+              <span>{regenerating ? 'REGENERATING...' : 'REGENERATE'}</span>
+            </button>
+          )}
         </div>
 
         {balances.length === 0 && activeSettlement.length === 0 ? (
@@ -164,6 +280,8 @@ const StatsTab = ({
               const receiver = item.creditorName || item.receiverName || item.toPlayer || 'Player';
               const amount = item.amount || 0;
               const isPaid = Boolean(item.isPaid || item.paid);
+              const key = item.id || `${payer}->${receiver}->${amount}`;
+              const isSubmitting = submittingKeys.has(key);
 
               return (
                 <div
@@ -182,15 +300,40 @@ const StatsTab = ({
                     </span>
 
                     {isPaid ? (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-emerald-950 text-emerald-400 border border-emerald-500/50 shadow-sm">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => handleTogglePaid(item)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-emerald-950 hover:bg-emerald-900 active:scale-95 text-emerald-400 border border-emerald-500/50 shadow-sm transition cursor-pointer disabled:opacity-50"
+                        title="Click to mark unpaid"
+                      >
+                        {isSubmitting ? (
+                          <div className="w-3.5 h-3.5 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        )}
                         <span>PAID ✓</span>
-                      </span>
+                      </button>
                     ) : (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-amber-950 text-amber-300 border border-amber-500/50 shadow-sm">
-                        <Clock className="w-3.5 h-3.5 animate-pulse" />
-                        <span>PENDING</span>
-                      </span>
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => handleTogglePaid(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-amber-950 hover:bg-amber-900 active:scale-95 text-amber-300 border border-amber-500/50 shadow-sm transition cursor-pointer disabled:opacity-50"
+                        title="Mark this payment as paid"
+                      >
+                        {isSubmitting ? (
+                          <>
+                            <div className="w-3.5 h-3.5 border-2 border-amber-300 border-t-transparent rounded-full animate-spin" />
+                            <span>SAVING...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Clock className="w-3.5 h-3.5" />
+                            <span>MARK PAID</span>
+                          </>
+                        )}
+                      </button>
                     )}
                   </div>
                 </div>

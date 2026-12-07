@@ -13,30 +13,439 @@ import com.bankpoker.app.data.local.entity.EntryFeeHistoryInfo
 import com.bankpoker.app.data.remote.dto.CreateTableResponse
 import com.bankpoker.app.repository.PokerRepository
 import com.bankpoker.app.repository.RemoteRepository
+import com.bankpoker.app.data.remote.dto.GroupTableItem
+import com.bankpoker.app.data.remote.dto.toGroupTableItem
+import com.bankpoker.app.data.remote.dto.toPokerTable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class GroupDetailViewModel(
     private val repository: PokerRepository,
     private val groupId: String,
-    private val remoteRepository: RemoteRepository? = null
+    private val remoteRepository: RemoteRepository? = null,
+    private val socketManager: com.bankpoker.app.data.remote.SocketManager? = null
 ) : ViewModel() {
 
     private val _group = MutableStateFlow<PlayerGroup?>(null)
     val group: StateFlow<PlayerGroup?> = _group.asStateFlow()
 
     val tables: Flow<List<PokerTable>> = repository.getTablesByGroupId(groupId)
+
+    private val _serverTables = MutableStateFlow<List<GroupTableItem>>(emptyList())
+    val groupTables: Flow<List<GroupTableItem>> = combine(_serverTables, repository.getTablesByGroupId(groupId)) { serverList, localList ->
+        if (serverList.isNotEmpty()) {
+            serverList
+        } else {
+            localList.map { it.toGroupTableItem() }
+        }
+    }
     val balances: Flow<List<GroupBalance>> = repository.getBalancesByGroupId(groupId)
     val payments: Flow<List<Payment>> = repository.getPaymentsByGroupId(groupId)
     val entryFeeDebtors: Flow<List<UnpaidEntryFeeInfo>> = repository.getUnpaidEntryFeeDebtorsByGroupId(groupId)
     val entryFeeHistory: Flow<List<EntryFeeHistoryInfo>> = repository.getEntryFeeHistoryByGroupId(groupId)
 
+    private val _serverSettlement = MutableStateFlow<List<com.bankpoker.app.ui.screens.Settlement>>(emptyList())
+    val serverSettlement: StateFlow<List<com.bankpoker.app.ui.screens.Settlement>> = _serverSettlement.asStateFlow()
+
+    private val _isOffline = MutableStateFlow(false)
+    val isOffline: StateFlow<Boolean> = _isOffline.asStateFlow()
+
+    private val _passwordResetRequests = MutableStateFlow<List<com.bankpoker.app.data.remote.dto.PasswordResetRequestDto>>(emptyList())
+    val passwordResetRequests: StateFlow<List<com.bankpoker.app.data.remote.dto.PasswordResetRequestDto>> = _passwordResetRequests.asStateFlow()
+
+    private val _leaderboard = MutableStateFlow<com.bankpoker.app.data.remote.dto.LeaderboardResponse?>(null)
+    val leaderboard: StateFlow<com.bankpoker.app.data.remote.dto.LeaderboardResponse?> = _leaderboard.asStateFlow()
+
+    private val _isLoadingLeaderboard = MutableStateFlow(false)
+    val isLoadingLeaderboard: StateFlow<Boolean> = _isLoadingLeaderboard.asStateFlow()
+
+    private val _isGroupAdmin = MutableStateFlow(false)
+    val isGroupAdmin: StateFlow<Boolean> = _isGroupAdmin.asStateFlow()
+
+    private val _adminOverview = MutableStateFlow<com.bankpoker.app.data.remote.dto.GroupAdminOverviewResponse?>(null)
+    val adminOverview: StateFlow<com.bankpoker.app.data.remote.dto.GroupAdminOverviewResponse?> = _adminOverview.asStateFlow()
+
+    private val _isLoadingAdmin = MutableStateFlow(false)
+    val isLoadingAdmin: StateFlow<Boolean> = _isLoadingAdmin.asStateFlow()
+
+    private var debouncedRefreshJob: Job? = null
+    private var inFlightTablesJob: Job? = null
+    private var inFlightBalancesJob: Job? = null
+    private var inFlightSettlementJob: Job? = null
+
+    /**
+     * Coalesce rapid Socket.IO / UI refresh triggers into at most 1 network refresh per 500ms.
+     * Wave 1 fetches core tables + balances immediately; Wave 2 defers settlement by 400ms.
+     */
+    fun scheduleGroupRefresh(includeLeaderboard: Boolean = false, delayMs: Long = 500L) {
+        if (remoteRepository == null) return
+        debouncedRefreshJob?.cancel()
+        debouncedRefreshJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            fetchServerTables()
+            fetchServerBalances()
+            delay(400L)
+            fetchServerSettlement()
+            if (includeLeaderboard) {
+                fetchLeaderboard()
+            }
+        }
+    }
+
+    fun fetchAdminOverview() {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            _isLoadingAdmin.value = true
+            try {
+                val g = _group.value ?: repository.getGroupById(groupId)
+                val targetGroupId = g?.serverId ?: groupId
+                val res = remoteRepository.getGroupAdminOverview(targetGroupId)
+                if (res.isSuccess) {
+                    _isGroupAdmin.value = true
+                    _adminOverview.value = res.getOrNull()
+                }
+            } catch (e: Exception) {
+                Log.w("GroupDetailVM", "Non-admin or error loading admin overview", e)
+            } finally {
+                _isLoadingAdmin.value = false
+            }
+        }
+    }
+
+    fun updateGroupMemberRole(userId: String, role: String, onResult: (Result<String>) -> Unit) {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val res = remoteRepository.updateGroupMemberRole(g?.serverId ?: groupId, userId, role)
+            if (res.isSuccess) fetchAdminOverview()
+            onResult(res)
+        }
+    }
+
+    fun removeGroupMember(userId: String, onResult: (Result<String>) -> Unit) {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val res = remoteRepository.removeGroupMember(g?.serverId ?: groupId, userId)
+            if (res.isSuccess) {
+                fetchAdminOverview()
+                fetchServerBalances()
+                fetchLeaderboard()
+            }
+            onResult(res)
+        }
+    }
+
+    fun loadAdminTableDetail(tableId: String, onLoaded: (com.bankpoker.app.data.remote.dto.GroupAdminTableDetailResponse?) -> Unit) {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val res = remoteRepository.getGroupAdminTable(g?.serverId ?: groupId, tableId)
+            onLoaded(res.getOrNull())
+        }
+    }
+
+    fun updateAdminTableStatus(tableId: String, status: String? = null, isDeleted: Boolean? = null, onResult: (Result<String>) -> Unit) {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val res = remoteRepository.updateGroupAdminTableStatus(g?.serverId ?: groupId, tableId, status, isDeleted)
+            if (res.isSuccess) {
+                fetchAdminOverview()
+                fetchServerTables()
+                fetchServerBalances()
+                fetchLeaderboard()
+            }
+            onResult(res)
+        }
+    }
+
+    fun updateAdminTableTx(tableId: String, isBuyIn: Boolean, txId: String, amount: Long, note: String?, onResult: (Result<String>) -> Unit) {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val res = remoteRepository.updateGroupAdminTableTx(g?.serverId ?: groupId, tableId, isBuyIn, txId, amount, note)
+            if (res.isSuccess) {
+                fetchAdminOverview()
+                fetchServerBalances()
+                fetchLeaderboard()
+            }
+            onResult(res)
+        }
+    }
+
+    fun deleteAdminTableTx(tableId: String, isBuyIn: Boolean, txId: String, onResult: (Result<String>) -> Unit) {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val res = remoteRepository.deleteGroupAdminTableTx(g?.serverId ?: groupId, tableId, isBuyIn, txId)
+            if (res.isSuccess) {
+                fetchAdminOverview()
+                fetchServerBalances()
+                fetchLeaderboard()
+            }
+            onResult(res)
+        }
+    }
+
+    fun fetchLeaderboard() {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            _isLoadingLeaderboard.value = true
+            try {
+                val g = _group.value ?: repository.getGroupById(groupId)
+                val targetGroupId = g?.serverId ?: groupId
+                val res = remoteRepository.getGroupLeaderboard(targetGroupId)
+                if (res.isSuccess) {
+                    _leaderboard.value = res.getOrNull()
+                }
+            } catch (e: Exception) {
+                Log.w("GroupDetailVM", "Non-fatal error fetching leaderboard", e)
+            } finally {
+                _isLoadingLeaderboard.value = false
+            }
+        }
+    }
+
+    fun fetchPasswordResets() {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            try {
+                val g = _group.value ?: repository.getGroupById(groupId)
+                val targetGroupId = g?.serverId ?: groupId
+                val res = remoteRepository.getGroupPasswordResets(targetGroupId)
+                if (res.isSuccess) {
+                    _passwordResetRequests.value = res.getOrNull() ?: emptyList()
+                }
+            } catch (e: Exception) {
+                Log.w("GroupDetailVM", "Non-fatal error fetching password resets", e)
+            }
+        }
+    }
+
+    fun resetMemberPassword(
+        userId: String,
+        newPassword: String? = null,
+        generateCode: Boolean = true,
+        onResult: (Result<com.bankpoker.app.data.remote.dto.AdminResetPasswordResponse>) -> Unit
+    ) {
+        if (remoteRepository == null) {
+            onResult(Result.failure(Exception("Online connection required")))
+            return
+        }
+        viewModelScope.launch {
+            val g = _group.value ?: repository.getGroupById(groupId)
+            val targetGroupId = g?.serverId ?: groupId
+            val res = remoteRepository.resetGroupMemberPassword(
+                groupId = targetGroupId,
+                userId = userId,
+                newPassword = newPassword,
+                generateCode = generateCode
+            )
+            if (res.isSuccess) {
+                fetchPasswordResets()
+            }
+            onResult(res)
+        }
+    }
+
     init {
         viewModelScope.launch {
-            _group.value = repository.getGroupById(groupId)
+            var g = repository.getGroupById(groupId)
+            if (g == null && remoteRepository != null) {
+                try {
+                    val groupsRes = remoteRepository.getMyGroups()
+                    val match = groupsRes.getOrNull()?.find { it.id == groupId }
+                    if (match != null) {
+                        g = repository.createGroup(
+                            name = match.name,
+                            mode = "ONLINE",
+                            serverId = match.id,
+                            customId = match.id
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.w("GroupDetailVM", "Failed to resolve group from server on init", e)
+                }
+            }
+            _group.value = g
+            val sId = g?.serverId ?: g?.id ?: groupId
+            socketManager?.joinGroup(sId)
+            fetchServerTables()
+            fetchServerBalances()
+            delay(400L)
+            fetchServerSettlement()
+            fetchLeaderboard()
+            fetchAdminOverview()
+        }
+
+        viewModelScope.launch {
+            com.bankpoker.app.data.sync.NetworkMonitor.syncCompleted.collect {
+                scheduleGroupRefresh(delayMs = 200L)
+            }
+        }
+
+        if (socketManager != null) {
+            viewModelScope.launch {
+                socketManager.events.collect { event ->
+                    when (event.event) {
+                        "entry_fee_updated" -> {
+                            val eventGroupId = event.payload?.optString("groupId", "")
+                            val currentGroup = _group.value ?: repository.getGroupById(groupId)
+                            val sId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
+                            if (eventGroupId.isNullOrEmpty() || eventGroupId == sId || eventGroupId == groupId) {
+                                handleEntryFeeUpdated(event.payload)
+                            }
+                        }
+                        "table_created", "table_closed", "table_updated", "table_published",
+                        "buyin_recorded", "buyin_updated", "exit_recorded", "exit_updated",
+                        "settlement_done", "group_updated", "payment_created", "payment_updated", "payment_deleted" -> {
+                            val eventGroupId = event.payload?.optString("groupId", "")
+                            val currentGroup = _group.value ?: repository.getGroupById(groupId)
+                            val sId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
+                            if (eventGroupId.isNullOrEmpty() || eventGroupId == sId || eventGroupId == groupId) {
+                                scheduleGroupRefresh()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun handleEntryFeeUpdated(payload: org.json.JSONObject?) {
+        if (payload == null) {
+            fetchServerTables()
+            return
+        }
+        val tableId = payload.optString("tableId", "")
+        val paid = payload.optBoolean("paid", false)
+        val playerId = payload.optString("playerId", "")
+        val hasPaidCount = payload.has("paidCount") && !payload.isNull("paidCount")
+        val paidCount = if (hasPaidCount) payload.optInt("paidCount") else null
+        val hasSeatedCount = payload.has("seatedCount") && !payload.isNull("seatedCount")
+        val seatedCount = if (hasSeatedCount) payload.optInt("seatedCount") else null
+
+        viewModelScope.launch {
+            val matchedTableId = if (tableId.isNotEmpty()) {
+                tableId
+            } else if (playerId.isNotEmpty()) {
+                repository.getPlayerById(playerId)?.tableId
+            } else {
+                null
+            }
+
+            if (!matchedTableId.isNullOrEmpty()) {
+                _serverTables.value = _serverTables.value.map { t ->
+                    if (t.id == matchedTableId) {
+                        t.copy(
+                            paidCount = paidCount ?: t.paidCount,
+                            seatedCount = seatedCount ?: t.seatedCount
+                        )
+                    } else {
+                        t
+                    }
+                }
+            }
+            scheduleGroupRefresh()
+        }
+    }
+
+    fun fetchServerTables() {
+        if (remoteRepository == null) return
+        if (inFlightTablesJob?.isActive == true) return
+        inFlightTablesJob = viewModelScope.launch {
+            if (repository.getPendingOutboxCount() > 0) {
+                Log.d("GroupDetailVM", "Refresh barrier: skipping fetchServerTables while outbox has pending ops")
+                return@launch
+            }
+            try {
+                val currentGroup = _group.value ?: repository.getGroupById(groupId)
+                val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
+                var result = remoteRepository.getGroupTables(serverGroupId)
+                if (result.isFailure) {
+                    delay(500L)
+                    result = remoteRepository.getGroupTables(serverGroupId)
+                }
+                if (result.isSuccess) {
+                    val serverList = result.getOrNull() ?: emptyList()
+                    val mapped = serverList.map { it.toGroupTableItem() }
+                    _serverTables.value = mapped
+
+                    // Cache in Room as fallback
+                    val roomTables = mapped.map { it.toPokerTable() }
+                    repository.cacheGroupTables(roomTables)
+                } else {
+                    Log.w("GroupDetailVM", "Failed to fetch server tables: ${result.exceptionOrNull()?.message}")
+                }
+            } catch (e: Exception) {
+                Log.e("GroupDetailVM", "Error in fetchServerTables: ${e.message}")
+            }
+        }
+    }
+
+    fun fetchServerBalances() {
+        if (remoteRepository == null) return
+        if (inFlightBalancesJob?.isActive == true) return
+        inFlightBalancesJob = viewModelScope.launch {
+            if (repository.getPendingOutboxCount() > 0) {
+                Log.d("GroupDetailVM", "Refresh barrier: skipping fetchServerBalances while outbox has pending ops")
+                return@launch
+            }
+            try {
+                val currentGroup = _group.value ?: repository.getGroupById(groupId)
+                val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
+                var result = remoteRepository.getGroupBalances(serverGroupId)
+                if (result.isFailure) {
+                    delay(500L)
+                    result = remoteRepository.getGroupBalances(serverGroupId)
+                }
+                if (result.isSuccess) {
+                    val serverList = result.getOrNull() ?: emptyList()
+                    val mapped = serverList.map { dto ->
+                        GroupBalance(
+                            id = "${groupId}_${dto.name.trim().lowercase()}",
+                            groupId = groupId,
+                            playerName = dto.name.trim(),
+                            balance = dto.balance
+                        )
+                    }
+                    repository.replaceGroupBalances(groupId, mapped)
+                    _isOffline.value = false
+                } else {
+                    _isOffline.value = true
+                    Log.w("GroupDetailVM", "Failed to fetch server balances: ${result.exceptionOrNull()?.message}")
+                }
+            } catch (e: Exception) {
+                _isOffline.value = true
+                Log.e("GroupDetailVM", "Error in fetchServerBalances: ${e.message}")
+            }
+        }
+    }
+
+    fun fetchServerSettlement() {
+        if (remoteRepository == null) return
+        if (inFlightSettlementJob?.isActive == true) return
+        inFlightSettlementJob = viewModelScope.launch {
+            if (repository.getPendingOutboxCount() > 0) return@launch
+            try {
+                val currentGroup = _group.value ?: repository.getGroupById(groupId)
+                val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
+                val result = remoteRepository.getGroupSettlement(serverGroupId)
+                result.onSuccess { list ->
+                    _serverSettlement.value = list
+                }.onFailure { e ->
+                    Log.e("GroupDetailVM", "Failed to fetch server settlement: ${e.message}")
+                }
+            } catch (e: Exception) {
+                Log.e("GroupDetailVM", "Error in fetchServerSettlement: ${e.message}")
+            }
         }
     }
 
@@ -67,9 +476,19 @@ class GroupDetailViewModel(
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
             if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
-                remoteRepository.recordPayment(serverGroupId, payerName, receiverName, amount)
-                syncSettlementToServer()
-                syncGroupStatsToServer()
+                val res = remoteRepository.recordPayment(serverGroupId, payerName, receiverName, amount)
+                if (res.isSuccess) {
+                    syncSettlementToServer()
+                    syncGroupStatsToServer()
+                } else {
+                    val payload = org.json.JSONObject().apply {
+                        put("groupId", serverGroupId)
+                        put("fromPlayer", payerName)
+                        put("toPlayer", receiverName)
+                        put("amount", amount)
+                    }
+                    repository.enqueueOutbox("ADD_PAYMENT", java.util.UUID.randomUUID().toString(), payload.toString())
+                }
             }
         }
     }
@@ -99,17 +518,23 @@ class GroupDetailViewModel(
     ) {
         viewModelScope.launch {
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
+            val isOnline = (currentGroup == null || !currentGroup.mode.equals("OFFLINE", ignoreCase = true)) && remoteRepository != null
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
-            if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
+            if (isOnline) {
                 // Online group: API call -> Server success -> Room Insert
-                val result = remoteRepository.createTable(
+                val result = remoteRepository!!.createTable(
                     groupId = serverGroupId,
                     name = name.trim(),
                     chipValue = chipValue,
                     entryFee = if (hasEntryFee) entryFee else null
                 )
                 if (result.isSuccess) {
-                    val serverTableId = result.getOrNull()?.tableId
+                    val resObj = result.getOrNull()
+                    val serverTableId = resObj?.resolvedTableId?.takeIf { it.isNotBlank() } ?: resObj?.tableId
+                    if (serverTableId.isNullOrBlank()) {
+                        onError?.invoke("Server failed to return a valid table ID.")
+                        return@launch
+                    }
                     val table = repository.createTable(
                         name = name.trim(),
                         chipValue = chipValue,
@@ -118,10 +543,32 @@ class GroupDetailViewModel(
                         entryFee = entryFee,
                         customId = serverTableId
                     )
+                    fetchServerTables()
                     onSuccess?.invoke(table)
                 } else {
-                    val errorMsg = result.exceptionOrNull()?.message ?: "Failed to create online table on server."
-                    onError?.invoke(errorMsg)
+                    val errMsg = result.exceptionOrNull()?.message ?: ""
+                    if (com.bankpoker.app.data.sync.SyncOutboxManager.isPermanentClientError(errMsg)) {
+                        onError?.invoke(errMsg.ifBlank { "Failed to create online table on server." })
+                    } else {
+                        // Offline-first fallback: create table locally & enqueue CREATE_TABLE
+                        val localTable = repository.createTable(
+                            name = name.trim(),
+                            chipValue = chipValue,
+                            groupId = groupId,
+                            hasEntryFee = hasEntryFee,
+                            entryFee = entryFee
+                        )
+                        val payload = org.json.JSONObject().apply {
+                            put("groupId", serverGroupId)
+                            put("name", name.trim())
+                            if (chipValue != null) put("chipValue", chipValue)
+                            put("hasEntryFee", hasEntryFee)
+                            if (hasEntryFee && entryFee != null) put("entryFee", entryFee)
+                        }
+                        repository.enqueueOutbox("CREATE_TABLE", localTable.id, payload.toString())
+                        _serverTables.value = listOf(localTable.toGroupTableItem()) + _serverTables.value
+                        onSuccess?.invoke(localTable)
+                    }
                 }
             } else {
                 // Offline group: Direct local creation in Room
@@ -132,6 +579,7 @@ class GroupDetailViewModel(
                     hasEntryFee = hasEntryFee,
                     entryFee = entryFee
                 )
+                fetchServerTables()
                 onSuccess?.invoke(table)
             }
         }
@@ -140,12 +588,14 @@ class GroupDetailViewModel(
     fun updateTable(tableId: String, name: String, chipValue: Long?, hasEntryFee: Boolean, entryFee: Long?) {
         viewModelScope.launch {
             repository.updateTable(tableId, name, chipValue, hasEntryFee, entryFee)
+            fetchServerTables()
         }
     }
 
     fun deleteTable(tableId: String) {
         viewModelScope.launch {
             repository.deleteTableCascade(tableId)
+            fetchServerTables()
         }
     }
 
@@ -159,29 +609,61 @@ class GroupDetailViewModel(
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
             if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
-                remoteRepository.recordPayment(serverGroupId, fromPlayer, toPlayer, amount)
-                syncSettlementToServer()
-                syncGroupStatsToServer()
+                val res = remoteRepository.recordPayment(serverGroupId, fromPlayer, toPlayer, amount)
+                if (res.isSuccess) {
+                    fetchServerSettlement()
+                    syncGroupStatsToServer()
+                } else {
+                    val payload = org.json.JSONObject().apply {
+                        put("groupId", serverGroupId)
+                        put("fromPlayer", fromPlayer)
+                        put("toPlayer", toPlayer)
+                        put("amount", amount)
+                    }
+                    repository.enqueueOutbox("ADD_PAYMENT", java.util.UUID.randomUUID().toString(), payload.toString())
+                }
+            }
+        }
+    }
+
+    fun toggleSettlementPaid(settlement: com.bankpoker.app.ui.screens.Settlement) {
+        viewModelScope.launch {
+            val currentGroup = _group.value ?: repository.getGroupById(groupId)
+            val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
+            val nextPaid = !settlement.isPaid
+            if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
+                // Optimistically remove from pending settlements list
+                if (nextPaid) {
+                    _serverSettlement.value = _serverSettlement.value.filter { it.id != settlement.id }
+                    repository.recordPayment(groupId, settlement.fromPlayer, settlement.toPlayer, settlement.amount)
+                }
+                if (settlement.id.isNotBlank()) {
+                    remoteRepository.toggleSettlementPaid(serverGroupId, settlement.id, nextPaid)
+                }
+                fetchServerSettlement()
+                fetchServerBalances()
+            } else {
+                repository.recordPayment(groupId, settlement.fromPlayer, settlement.toPlayer, settlement.amount)
+            }
+        }
+    }
+
+    fun regenerateSettlement() {
+        if (remoteRepository == null) return
+        viewModelScope.launch {
+            val currentGroup = _group.value ?: repository.getGroupById(groupId)
+            if (currentGroup?.mode == "ONLINE") {
+                val serverGroupId = currentGroup.serverId ?: currentGroup.id
+                val result = remoteRepository.regenerateSettlementPlan(serverGroupId)
+                result.onSuccess { list ->
+                    _serverSettlement.value = list
+                }
             }
         }
     }
 
     fun syncSettlementToServer() {
-        if (remoteRepository == null) return
-        viewModelScope.launch {
-            try {
-                val currentGroup = _group.value ?: repository.getGroupById(groupId)
-                if (currentGroup?.mode == "ONLINE") {
-                    val serverGroupId = currentGroup.serverId ?: currentGroup.id
-                    val currentBalances = repository.getBalancesByGroupIdOnce(groupId)
-                    val settlements = com.bankpoker.app.ui.screens.calculateGroupSettlement(currentBalances)
-                    android.util.Log.d("SettlementSync", "Pushing ${settlements.size} rows to server group: $serverGroupId")
-                    remoteRepository.syncSettlement(serverGroupId, settlements)
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("SettlementSync", "FAILED in syncSettlementToServer: ${e.message}", e)
-            }
-        }
+        fetchServerSettlement()
     }
 
     fun syncGroupStatsToServer() {
@@ -202,13 +684,7 @@ class GroupDetailViewModel(
     }
 
     fun syncSettlementPlan(settlements: List<com.bankpoker.app.ui.screens.Settlement>) {
-        viewModelScope.launch {
-            val currentGroup = _group.value ?: repository.getGroupById(groupId)
-            val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
-            if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
-                remoteRepository.syncSettlement(serverGroupId, settlements)
-            }
-        }
+        fetchServerSettlement()
     }
 
     private val _isConverting = MutableStateFlow(false)
@@ -398,12 +874,13 @@ class GroupDetailViewModel(
 class GroupDetailViewModelFactory(
     private val repository: PokerRepository,
     private val groupId: String,
-    private val remoteRepository: RemoteRepository? = null
+    private val remoteRepository: RemoteRepository? = null,
+    private val socketManager: com.bankpoker.app.data.remote.SocketManager? = null
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(GroupDetailViewModel::class.java)) {
             @Suppress("UNCHECKED_CAST")
-            return GroupDetailViewModel(repository, groupId, remoteRepository) as T
+            return GroupDetailViewModel(repository, groupId, remoteRepository, socketManager) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class")
     }

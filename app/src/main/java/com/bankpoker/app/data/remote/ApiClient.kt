@@ -1,11 +1,14 @@
 package com.bankpoker.app.data.remote
 
 import android.content.Context
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.net.InetAddress
+import java.net.Inet6Address
 import java.util.concurrent.TimeUnit
 
 /**
@@ -27,12 +30,46 @@ object ApiClient {
     private var appContext: Context? = null
 
     /**
+     * Active X-Idempotency-Key attached to outbound mutation requests during FIFO outbox flush.
+     */
+    @Volatile
+    private var activeIdempotencyKey: String? = null
+
+    suspend fun <T> withIdempotencyKey(opId: String, block: suspend () -> T): T {
+        val prev = activeIdempotencyKey
+        activeIdempotencyKey = opId
+        return try {
+            block()
+        } finally {
+            activeIdempotencyKey = prev
+        }
+    }
+
+    /**
      * Initialize ApiClient with Application context on startup.
      */
     fun initialize(context: Context) {
         appContext = context.applicationContext
         val savedUrl = ServerConfigManager.getInstance(context).getBaseUrl()
         rebuild(context, savedUrl)
+    }
+
+    /**
+     * IPv4-first DNS resolver: prevents broken mobile carrier IPv6 routes from stalling connections.
+     */
+    internal val ipv4FirstDns: Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return Dns.SYSTEM.lookup(hostname).sortedBy { it is Inet6Address }
+        }
+    }
+
+    internal fun buildSocketOkHttpClient(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .dns(ipv4FirstDns)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
     }
 
     private fun createOkHttpClient(tokenManager: TokenManager?): OkHttpClient {
@@ -43,22 +80,25 @@ object ApiClient {
         val authInterceptor = Interceptor { chain ->
             val originalRequest = chain.request()
             val token = tokenManager?.getToken()
+            val idempKey = activeIdempotencyKey
 
-            val newRequest = if (!token.isNullOrBlank()) {
-                originalRequest.newBuilder()
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            } else {
-                originalRequest
+            val builder = originalRequest.newBuilder()
+            if (!token.isNullOrBlank()) {
+                builder.header("Authorization", "Bearer $token")
             }
-            chain.proceed(newRequest)
+            if (!idempKey.isNullOrBlank() && originalRequest.method != "GET") {
+                builder.header("X-Idempotency-Key", idempKey)
+            }
+            chain.proceed(builder.build())
         }
 
         return OkHttpClient.Builder()
+            .dns(ipv4FirstDns)
             .addInterceptor(loggingInterceptor)
             .addInterceptor(authInterceptor)
-            .connectTimeout(ApiConfig.CONNECT_TIMEOUT, TimeUnit.SECONDS)
-            .readTimeout(ApiConfig.READ_TIMEOUT, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             .build()
     }
 

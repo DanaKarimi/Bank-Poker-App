@@ -1,165 +1,180 @@
-# 🃏 BankPoker
+# ♠ BankPoker (BankJoker)
 
-**BankPoker** is a full-stack, self-hosted poker bank and ledger management system designed for home-game hosts and players. It combines a native **Android Admin App** (Kotlin + Jetpack Compose + Room), a modern **Player Web App** (React + Vite + Tailwind CSS), and a lightweight **Node.js REST API Server** (Express + SQLite).
+**Self-hosted, offline-first poker table ledger, real-time chip tracker, and automated debt-settlement platform** — live at **[bankjoker.ir](https://bankjoker.ir)**.
 
-BankPoker manages poker tables, seated players, live buy-ins, cash-out exits, entry fees ("Voroodi"), cumulative group balances, and automated debt settlement calculations.
-
----
-
-## 🌟 Key Features
-
-### 1. Dual Operating Modes: Offline & Online
-- **Offline Mode (Local Room DB):** Manage standalone "Quick Tables" or local player groups on Android with zero internet connectivity required.
-- **Online Mode (Server Sync):** Host online poker groups synchronized in real-time with the Node.js server, allowing players to join via Web and request buy-ins and exits.
-- **Seamless Offline-to-Online Conversion:** Convert any existing offline group to an online server group with a single tap. All tables, player histories, balances, and settlements are bulk-uploaded and a unique 6-character Invite Code is generated.
-
-### 2. Player Identity Claim System
-- When players join a converted group via the Web App using an invite code, they are prompted to either **claim their existing pre-converted player name** (re-linking past history and stats) or **join as a new player**.
-- Native online groups seamlessly bind players to their authenticated account.
-
-### 3. Comprehensive Table & Chip Management
-- **Table Controls:** Active vs. Closed states, optional chip values, and table notes.
-- **Real-Time Buy-In & Exit Flow:**
-  - **Player Requests (Web):** Players can submit buy-in and exit requests with amounts and notes.
-  - **Admin Approval (Android):** Host receives notifications and approves/rejects requests.
-  - **Direct Admin Actions:** Host can directly add buy-ins or process cash-outs at the table.
-  - **Player Confirmation:** Two-way handshake confirming chip handoffs.
-- **Live Balances:** Instant calculations of chips in play, total buy-ins, total exits, and net player balance.
-
-### 4. Entry Fee (Voroodi) Tracking
-- Optional table entry fee configuration (`entryFee > 0`).
-- **Admin Control (Android):** Host marks entry fee as Paid/Unpaid for each seated player.
-- **Web App Badges:** Web tables display a dynamic green badge (`Entry Fee Paid ✓`) or red badge (`UNPAID`) based on the authenticated player's payment status.
-
-### 5. Group Balances & Statistical Insights
-- **Cumulative Ledger:** Automatically rolls up net player performance when group tables are closed.
-- **Player Stats:** Total buy-ins, total exits, net balance, and payment adjustments.
-- **Leaderboards:** Identifies 🏆 **Biggest Winner** and 💸 **Biggest Debtor**.
-- **Personal Player View:** Players on Web see their own personalized stats cards at the top of the group overview.
-
-### 6. Automated Settlement Plan
-- **Greedy Two-Pointer Algorithm:** Computes the minimal number of peer-to-peer transactions required to settle all debts in the group.
-- **Payment Badges:** Visual `PAID` (green) and `PENDING` (gold) badges for every debt row.
-- **Admin Settlement Action:** Host marks payments as settled, instantly syncing payment records to the backend.
-
-### 7. Audit History & Edits
-- Chronological transaction log of all buy-ins, cash-outs, and settlements.
-- Full edit and deletion support for hosts to correct bookkeeping errors.
-
-### 8. Authentication & Role-Based Access
-- Secure **JWT Authentication** with password hashing (`bcryptjs`).
-- Role permissions: `ADMIN` (Hosts managing tables and approving requests) and `PLAYER` (Viewing tables and submitting requests).
-
-### 9. Android Connectivity & IP Persistence
-- **Top-Left Globe Status Indicator:** Live visual indicator on the Android Home Screen (Green = Connected, Red = Disconnected).
-- **Persistent Server IP:** Server Base URL is stored in `SharedPreferences` (`ServerConfigManager`) and automatically loaded on app restart without re-entry.
-- **Rebuildable Retrofit Client:** Dynamically updates backend endpoints on the fly when the host switches Wi-Fi networks or server addresses.
+BankPoker eliminates spreadsheet errors and post-game settlement headaches for recurring poker clubs and home games. It provides a unified dark **Poker-Felt & Gold** experience across a **Native Android App (Jetpack Compose)** and a **Progressive Web App (React + Vite)** backed by a single self-hosted **Node.js + SQLite** server.
 
 ---
 
-## 🏗 System Architecture
+## System Architecture
 
-The repository is structured as a clean monorepo containing three core components:
-
+```text
+                       +-------------------------------------------+
+                       |           Cloudflare Edge / Tunnel        |
+                       |              https://bankjoker.ir         |
+                       +---------------------+---------------------+
+                                             | HTTP/2 (port 7844)
+                                             v
++--------------------------------------------+--------------------------------------------+
+|                              Ubuntu Self-Hosted Server                                  |
+|                                                                                         |
+|   +---------------------------------------------------------------------------------+   |
+|   |  bankpoker-nginx (nginx:alpine, :80)                                            |   |
+|   |  - Gzip level 6 + TCP framing (sendfile, tcp_nopush, tcp_nodelay)               |   |
+|   |  - Persistent upstream keepalive (32 conns) to Node                             |   |
+|   |  - Direct static /releases/*.apk & /releases/version.json serving               |   |
+|   |  - WebSocket upgrade proxy for /socket.io/                                      |   |
+|   +----------------------------------------+----------------------------------------+   |
+|                                            | http://bankpoker:3000                      |
+|                                            v                                            |
+|   +---------------------------------------------------------------------------------+   |
+|   |  bankpoker-app (Node.js + Express 5 + Socket.IO 4.8)                            |   |
+|   |  - JWT Auth + RBAC (USER / Group ADMIN / SUPER_ADMIN)                           |   |
+|   |  - X-Idempotency-Key Deduplication Middleware (processed_client_ops)            |   |
+|   |  - Server-Authoritative Balance & Minimum-Transfer Settlement Engine            |   |
+|   |  - Web Push (VAPID) + Optional FCM Notifications                                |   |
+|   +----------------------------------------+----------------------------------------+   |
+|                                            |                                            |
+|                                            v                                            |
+|   +---------------------------------------------------------------------------------+   |
+|   |  SQLite 3 (/app/data/bankpoker.db)                                              |   |
+|   |  - WAL Mode + PRAGMA busy_timeout=5000 + Composite Performance Indexes          |   |
+|   +---------------------------------------------------------------------------------+   |
++-----------------------------------------------------------------------------------------+
+                ^                                                     ^
+                | REST + Socket.IO + X-Idempotency-Key                | REST + Socket.IO + SW Cache
+                |                                                     |
++---------------+-----------------------+             +---------------+-----------------------+
+|   Android App (v1.9 / code 10)        |             |   Web PWA (React 19 + Vite 8)         |
+|   - Kotlin + Jetpack Compose + M3     |             |   - Tailwind CSS 3 + Lucide Icons     |
+|   - Room SQLite (v9, Migrations 1->9) |             |   - Service Worker (bankpoker-v4)     |
+|   - OkHttp IPv4-First DNS             |             |   - Inline Dark Boot Splash Screen    |
+|   - FIFO Outbox + sync_id_map         |             |   - Mobile-First Bottom Sheets        |
+|   - Mandatory In-App APK Updater      |             |   - SVG Rank Progression Bump Charts  |
++---------------------------------------+             +---------------------------------------+
 ```
+
+### Technology Stack
+
+| Layer | Technologies & Versions |
+|---|---|
+| **Android Client** | Kotlin, Jetpack Compose, Material 3, Room SQLite (Schema v9 with migrations `1→9`), Retrofit + OkHttp (`IPv4-first DNS`), Socket.IO client, `ConnectivityManager` NetworkCallback, FileProvider In-App APK Updater (`v1.9`, `compileSdk 35`, `minSdk 24`) |
+| **Web Client (PWA)** | React `19.2`, Vite `8.2`, Tailwind CSS `3.4`, React Router `7`, Axios `1.20` (with auto-retry), Socket.IO Client `4.8`, Service Worker (`bankpoker-v4` immutable `/assets/*` cache) |
+| **Backend & DB** | Node.js, Express `5.2`, Socket.IO `4.8`, SQLite3 `6.0` (`WAL`, `busy_timeout=5000`), `bcryptjs`, `jsonwebtoken`, `web-push` (`5s` timeout) |
+| **Deployment & Edge** | Docker Compose (`bankpoker-app` + `bankpoker-nginx`), Nginx Alpine reverse proxy, Cloudflare Tunnel, PowerShell APK publisher (`publish-apk.ps1`) |
+
+---
+
+## Core Features
+
+- **Live Poker Table Management:** Record `Buy-In` and `Exit` transactions with quick-add chip buttons (`+50`, `+100`, `+200`, `+500`, `+1000`), unified mobile bottom sheets for adding and editing transactions, real-time remaining chip validation, and instant Socket.IO synchronization across all seated devices.
+- **Server-Authoritative Balances & Debt Settlement Engine:** Computes net club balances using `(totalExits - totalBuyIns) + (paymentsSent - paymentsReceived)` with strict sign formatting (`+$3,000` / `-$1,700` / `$0`) and generates minimum-transfer settlement plans.
+- **True Offline-First Android Mode (`v1.9`):**
+  - Cold-starts immediately into cached groups, tables, balances, and group members (`cached_group_members`) without forcing logout offline.
+  - Create tables, seat players, record Buy-Ins/Exits, close tables (with immediate local balance recalculation), and record payments 100% offline.
+  - Edits or deletions to still-pending offline Buy-Ins/Exits mutate or remove the pending Outbox payload in-place.
+  - Strict FIFO `SyncOutboxManager` resolves local-to-server IDs via `sync_id_map`, attaches `X-Idempotency-Key` headers for zero-duplicate server replay, enforces a Room refresh barrier until `0` ops remain, and auto-flushes on network reconnect with a live `OfflineSyncBanner`.
+- **All-Time Group Leaderboard & Historical Rank Progression:** Interactive SVG Bump Chart tracking player rank trajectories across closed sessions, paired with win-rate and net-profit standings.
+- **Group Admin & Super Admin Controls:**
+  - Group-scoped Admin Panel for promoting/demoting group admins, `$0`-balance-guarded soft member removal, and post-close table transaction corrections.
+  - Super Admin dashboard with exclusive password-reset request management and full platform oversight.
+- **Versioned APK Release Pipeline & In-App Auto-Updater:** Automated `scripts/publish-apk.ps1` uploads `BankPoker-v{version}.apk` and `version.json` to Nginx `/releases/`; the Android app checks `/releases/version.json` on launch and downloads/installs updates directly via `FileProvider`.
+
+---
+
+## Repository Structure
+
+```text
 BankPoker/
-├── server/          # Backend REST API (Node.js + Express + SQLite)
-├── web/             # Frontend Client for Players (React 19 + Vite + Tailwind CSS)
-├── app/             # Native Mobile Admin App (Kotlin + Jetpack Compose + Room)
-├── REQUIREMENTS.md  # Detailed setup checklist and dependencies for fresh environments
-└── README.md        # Product documentation
-```
-
-### Data Flow Overview
-
-```
-                      ┌────────────────────────────────────────┐
-                      │          Android Host App              │
-                      │  (Kotlin, Compose, Room, Retrofit)     │
-                      └──────────────────┬─────────────────────┘
-                                         │ HTTP / REST (JWT)
-                                         ▼
-┌──────────────────────┐      ┌────────────────────────┐      ┌──────────────────────┐
-│   Player Web App     │ ───► │     Node.js Server     │ ◄─── │   SQLite Database    │
-│ (React, Vite, Axios) │      │ (Express, Auth, Sync)  │      │  (server/bankpoker.db)│
-└──────────────────────┘      └────────────────────────┘      └──────────────────────┘
+├── app/                     # Native Android app (Kotlin, Jetpack Compose, Room v9, Sync Engine)
+│   ├── build.gradle.kts     # Android SDK config, versionCode & versionName
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── res/xml/file_paths.xml
+│       └── java/com/bankpoker/app/
+│           ├── data/        # Room entities/DAOs/migrations, Retrofit ApiClient, SyncOutboxManager, NetworkMonitor
+│           ├── ui/          # Compose screens, bottom sheets, theme tokens, OfflineSyncBanner, AppUpdateDialog
+│           ├── update/      # In-app APK updater (AppUpdateManager)
+│           └── viewmodel/   # Debounced, refresh-barrier-protected ViewModels
+├── server/                  # Node.js + Express + Socket.IO + SQLite backend
+│   ├── package.json
+│   └── src/
+│       ├── server.js        # Express + Socket.IO entrypoint
+│       ├── database/        # db.js (WAL, busy_timeout, pruning) & schema.sql
+│       ├── middleware/      # auth.js (JWT + RBAC) & idempotency.js (X-Idempotency-Key)
+│       ├── routes/          # auth, groups, tables, requests, sync, lookup, notifications, admin
+│       └── services/        # Web Push & FCM notification dispatcher
+├── web/                     # React + Vite + Tailwind Progressive Web App
+│   ├── index.html           # Zero-dependency inline dark Poker-Felt boot splash screen
+│   ├── public/sw.js         # bankpoker-v4 immutable asset cache Service Worker
+│   └── src/                 # Pages, mobile bottom sheets, Bump Chart, Axios retry client
+├── nginx/
+│   └── default.conf         # Gzip, upstream keepalive, WebSocket proxy, /releases/ APK serving
+├── scripts/
+│   └── publish-apk.ps1      # Versioned APK + version.json publisher over SSH/SCP
+├── Dockerfile               # Multi-stage production container build
+└── docker-compose.yml       # bankpoker-app + bankpoker-nginx orchestration
 ```
 
 ---
 
-## 🚀 How to Run
+## Setup, Build & Deployment
 
-### 1. Start the Backend Server
+### 1. Run Backend & Web Locally
 
-```bash
+```powershell
+# Backend (port 3000)
 cd server
 npm install
 npm run dev
-```
 
-- **Port:** `3000` (`http://localhost:3000`)
-- **Health Check:** `http://localhost:3000/api/health`
-- **Database:** Auto-creates `server/bankpoker.db` on launch.
-
-### 2. Start the Player Web App
-
-```bash
-cd web
+# Web PWA (Vite dev server)
+cd ..\web
 npm install
 npm run dev
 ```
 
-- **Port:** `5173` (`http://localhost:5173`)
-- **Backend API URL:** Configured via `VITE_API_URL` (defaults to `http://localhost:3000`).
-
-### 3. Run the Android Admin App
-
-1. Open the project root in **Android Studio**.
-2. Sync Gradle dependencies.
-3. Build and launch on an Android device or emulator:
-   ```bash
-   ./gradlew assembleDebug
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
-4. **Configure Server IP in Android:**
-   - Tap the **Globe Icon** in the top-left of the Android Home Screen.
-   - Enter your server IP (e.g. `10.0.2.2` for emulator, or your local LAN IP like `192.168.1.50`).
-   - Tap **Save & Connect**. The indicator will turn **Green** upon successful connection.
-
-### 4. Docker Compose Deployment (Ubuntu PC Production)
-
-For self-hosted production deployment on the dedicated Ubuntu server (with Nginx reverse proxy and persistent SQLite storage):
-
-```bash
-# 1. Copy environment template
-cp .env.example .env
-
-# 2. Build and run the production stack
-docker compose up -d --build
+Build production Web bundle (`web/dist`):
+```powershell
+cd web
+npm run build
 ```
 
-- **Nginx Entrypoint:** Port `80` (`http://localhost/` or `http://<UBUNTU_IP>/`)
-- **Persistent Data:** Stored in `./data/bankpoker.db`
-- Complete migration from PM2 and safety instructions: 👉 **[DEPLOY_UBUNTU.md](DEPLOY_UBUNTU.md)**
+### 2. Build & Publish Android APK (Windows PowerShell)
+
+```powershell
+# Compile Kotlin & assemble debug APK
+.\gradlew.bat compileDebugKotlin assembleDebug --no-daemon
+
+# Publish versioned BankPoker-vX.Y.apk + version.json to production /releases/
+powershell -ExecutionPolicy Bypass -File .\scripts\publish-apk.ps1
+```
+
+### 3. Production Docker Compose Deployment (Ubuntu Server)
+
+```bash
+cd ~/BankPoker
+docker compose up -d --force-recreate bankpoker nginx
+
+# Health & Release Verification
+docker compose ps
+curl -i -s http://localhost/api/health
+curl -s http://localhost/releases/version.json
+```
 
 ---
 
-## 👤 User Accounts & Registration
+## Release History (`v1.0` – `v1.9`)
 
-BankPoker uses dynamic JWT authentication. You can create accounts directly through the application:
-
-- **Register via Web App:** Navigate to `http://localhost:5173/register` (or `http://localhost/register` in Docker) to create a player account.
-- **Register / Test via Android App:** Open the Server Settings screen (tap the Globe icon) to test authentication, registration, and login.
-
----
-
-## ⚙️ Documentation & Deployment Guides
-
-- **Ubuntu Production Deployment & Migration:** 👉 **[DEPLOY_UBUNTU.md](DEPLOY_UBUNTU.md)**
-- **System Requirements & Local Setup:** 👉 **[REQUIREMENTS.md](REQUIREMENTS.md)**
-
----
-
-## 📄 License
-
-This project is maintained for private poker management and educational use.
+| Version | Highlights |
+|---|---|
+| **v1.0** | Core stabilization: persistent Buy-In/Exit edits, player-grouped entry-fee history accordion, SQLite WAL + composite indexes, Room `MIGRATION_7_8`, self-service forgot password & admin-assisted reset, direct Web APK download. |
+| **v1.1** | All-time Group Leaderboard & historical rank progression SVG Bump Chart across Server, Web, and Android. |
+| **v1.2** | Canonical avatars/display names, table Member Picker, `$0`-balance-guarded soft member removal, and Group Admin Panel. |
+| **v1.3** | Mobile-first bottom sheets, `+50` quick chip, unified Poker-Felt & Gold Android theme, versioned APK filenames, and mandatory in-app Android updater. |
+| **v1.4** | Eliminated Android request storm & infinite `4xx` outbox retry loop, added `450–500ms` Socket.IO refresh debouncing, Nginx upstream keepalive, WebPush `5s` timeout, and SQLite `PRAGMA busy_timeout = 5000`. |
+| **v1.5** | Unified Edit Buy-In & Edit Exit bottom sheets, removed cluttering Pending Requests from Group header, restricted Password Reset management strictly to `SUPER_ADMIN`, and fixed mobile Web notification dropdown alignment. |
+| **v1.6** | Zero-flash inline dark boot splash screen, Nginx Gzip level 6 + route splitting, and Android OkHttp `IPv4-first DNS` with fast timeouts. |
+| **v1.7** | Immutable Cache-First Service Worker (`bankpoker-v4`) for instant `0ms` refreshes, two-wave staggered Group API loading with automatic GET retries, and Nginx low-MTU TCP framing. |
+| **v1.8** | Added installed app version footer badge in Android Profile screen. |
+| **v1.9** | Server `X-Idempotency-Key` deduplication middleware (`processed_client_ops`) and full Android Offline-First architecture (Room `MIGRATION_8_9`, `sync_id_map`, offline members cache, in-place pending edits, strict FIFO sync, refresh barrier, and live `OfflineSyncBanner`). |

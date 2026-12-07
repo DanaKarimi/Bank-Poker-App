@@ -2,19 +2,30 @@ package com.bankpoker.app.ui.screens
 
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateContentSize
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.CircleShape
@@ -33,6 +44,7 @@ import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
@@ -89,7 +101,8 @@ fun TableDetailScreen(
     onNavigateToRequests: ((String, String) -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    val players by viewModel.players.collectAsState(initial = emptyList())
+    val rawPlayers by viewModel.players.collectAsState(initial = emptyList())
+    val players = remember(rawPlayers) { rawPlayers.distinctBy { it.id } }
     val buyIns by viewModel.buyIns.collectAsState(initial = emptyList())
     val exitRecords by viewModel.exitRecords.collectAsState(initial = emptyList())
     val context = LocalContext.current
@@ -121,6 +134,78 @@ fun TableDetailScreen(
     var playerDeleteError by remember { mutableStateOf<String?>(null) }
     
     val coroutineScope = rememberCoroutineScope()
+    var isHeaderCollapsed by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val playersListState = rememberLazyListState()
+    val historyListState = rememberLazyListState()
+    val resultsListState = rememberLazyListState()
+
+    fun isListAtTop(): Boolean {
+        val state = when (selectedTab) {
+            0 -> playersListState
+            1 -> historyListState
+            else -> resultsListState
+        }
+        return state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset == 0
+    }
+
+    var pullDownAccumulator by remember { mutableFloatStateOf(0f) }
+
+    val nestedScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val delta = available.y
+                val atTop = isListAtTop()
+
+                if (delta < -6f && !isHeaderCollapsed) {
+                    // Downward scroll: collapse header quickly
+                    isHeaderCollapsed = true
+                    pullDownAccumulator = 0f
+                } else if (delta > 0f) {
+                    if (atTop && isHeaderCollapsed) {
+                        pullDownAccumulator += delta
+                        if (pullDownAccumulator > 35f) {
+                            isHeaderCollapsed = false
+                            pullDownAccumulator = 0f
+                        }
+                    } else {
+                        // Scrolling up while inside list: stay collapsed
+                        pullDownAccumulator = 0f
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                val atTop = isListAtTop()
+                if (available.y > 0f && atTop && isHeaderCollapsed) {
+                    pullDownAccumulator += available.y
+                    if (pullDownAccumulator > 35f) {
+                        isHeaderCollapsed = false
+                        pullDownAccumulator = 0f
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val atTop = isListAtTop()
+                if (available.y > 80f && atTop && isHeaderCollapsed) {
+                    isHeaderCollapsed = false
+                    pullDownAccumulator = 0f
+                }
+                if (!atTop && !isHeaderCollapsed) {
+                    isHeaderCollapsed = true
+                }
+                pullDownAccumulator = 0f
+                return Velocity.Zero
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -190,7 +275,7 @@ fun TableDetailScreen(
                     }) {
                         Icon(Icons.Default.Share, contentDescription = "Share Results", tint = Gold)
                     }
-                    if (uiState.table?.status == "ACTIVE") {
+                    if (uiState.table?.status == "ACTIVE" && uiState.isHostOrAdmin) {
                         IconButton(onClick = { showCloseTableDialog = true }) {
                             Text(
                                 text = "Close",
@@ -223,56 +308,136 @@ fun TableDetailScreen(
             CasinoWatermarks()
 
             Column(
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(nestedScrollConnection)
             ) {
-                // Summary bar
-                TableSummaryBar(
-                    totalBuyIns = uiState.totalBuyIns,
-                    totalExits = uiState.totalExits,
-                    remainingBalance = uiState.remainingBalance,
-                    chipValue = uiState.table?.chipValue
-                )
+                com.bankpoker.app.ui.components.OfflineSyncBanner()
 
-                if (!uiState.table?.code.isNullOrBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        GroupCodeChip(
-                            code = uiState.table!!.code!!,
-                            groupName = uiState.table?.name ?: "Table"
-                        )
-                    }
-                } else if (uiState.table?.status == "ACTIVE") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Button(
+                // Collapsible Header: smoothly morphs between Expanded Header and Compact Bar
+                AnimatedContent(
+                    targetState = isHeaderCollapsed,
+                    transitionSpec = {
+                        (fadeIn(animationSpec = tween(180)) + expandVertically(animationSpec = tween(200)))
+                            .togetherWith(fadeOut(animationSpec = tween(140)) + shrinkVertically(animationSpec = tween(200)))
+                    },
+                    label = "HeaderCollapseAnimation"
+                ) { collapsed ->
+                    if (collapsed) {
+                        CompactTableBar(
+                            tableName = uiState.table?.name ?: "Table",
+                            status = uiState.table?.status ?: "ACTIVE",
+                            chipValue = uiState.table?.chipValue,
+                            hasEntryFee = uiState.table?.hasEntryFee == true,
+                            entryFee = uiState.table?.entryFee,
                             onClick = {
-                                viewModel.publishTable { success, code, errorMsg ->
-                                    if (success) {
-                                        Toast.makeText(context, "Table published! Code: $code", Toast.LENGTH_SHORT).show()
-                                    } else if (errorMsg != null) {
-                                        Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
+                                coroutineScope.launch {
+                                    val state = when (selectedTab) {
+                                        0 -> playersListState
+                                        1 -> historyListState
+                                        else -> resultsListState
+                                    }
+                                    state.animateScrollToItem(0)
+                                }
+                                isHeaderCollapsed = false
+                            }
+                        )
+                    } else {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            // Summary bar (Admin) or My Table Stats (Non-Admin)
+                            if (uiState.isHostOrAdmin) {
+                                TableSummaryBar(
+                                    totalBuyIns = uiState.totalBuyIns,
+                                    totalExits = uiState.totalExits,
+                                    remainingBalance = uiState.remainingBalance,
+                                    chipValue = uiState.table?.chipValue
+                                )
+                            } else {
+                                MyTableStatsCard(
+                                    avatarId = uiState.currentUserAvatarId ?: "avatar_1",
+                                    name = uiState.currentUsername ?: "Player",
+                                    totalBuyIns = uiState.myTotalBuyIns,
+                                    totalExits = uiState.myTotalExits,
+                                    netBalance = uiState.myNetBalance,
+                                    chipValue = uiState.table?.chipValue
+                                )
+                            }
+
+                            if (uiState.table?.status == "CLOSED") {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    color = LoseRed.copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, LoseRed.copy(alpha = 0.6f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = null,
+                                            tint = LoseRed,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "TABLE CLOSED • HISTORY LOCKED",
+                                            color = LoseRed,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            letterSpacing = 1.sp
+                                        )
                                     }
                                 }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = FeltCard,
-                                contentColor = Gold
-                            ),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                        ) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = Gold)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Publish / Share Table", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            if (!uiState.table?.code.isNullOrBlank()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    GroupCodeChip(
+                                        code = uiState.table!!.code!!,
+                                        groupName = uiState.table?.name ?: "Table"
+                                    )
+                                }
+                            } else if (uiState.table?.status == "ACTIVE" && uiState.isHostOrAdmin) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            viewModel.publishTable { success, code, errorMsg ->
+                                                if (success) {
+                                                    Toast.makeText(context, "Table published! Code: $code", Toast.LENGTH_SHORT).show()
+                                                } else if (errorMsg != null) {
+                                                    Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = FeltCard,
+                                            contentColor = Gold
+                                        ),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.5f)),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = Gold)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Publish / Share Table", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -285,6 +450,14 @@ fun TableDetailScreen(
                     },
                     onExitClick = { player ->
                         selectedPlayerForExit = player
+                        showExitDialog = true
+                    },
+                    onDirectBuyInClick = {
+                        selectedPlayerForBuyIn = null
+                        showBuyInDialog = true
+                    },
+                    onDirectExitClick = {
+                        selectedPlayerForExit = null
                         showExitDialog = true
                     },
                     onDeletePlayer = { player ->
@@ -300,9 +473,15 @@ fun TableDetailScreen(
                     exitRecords = exitRecords,
                     tableId = uiState.table?.id ?: "",
                     viewModel = viewModel,
-                    isTableActive = uiState.table?.status == "ACTIVE",
+                    isTableActive = uiState.table?.status != "CLOSED",
                     tableHasEntryFee = uiState.table?.hasEntryFee == true,
-                    onPlayerClick = onPlayerClick
+                    onPlayerClick = onPlayerClick,
+                    isHostOrAdmin = uiState.isHostOrAdmin,
+                    selectedTab = selectedTab,
+                    onTabSelected = { selectedTab = it },
+                    playersListState = playersListState,
+                    historyListState = historyListState,
+                    resultsListState = resultsListState
                 )
             }
         }
@@ -311,28 +490,46 @@ fun TableDetailScreen(
     
     if (showAddPlayerDialog) {
         val savedNames by viewModel.savedPlayerNames.collectAsState(initial = emptyList())
+        val groupMembers by viewModel.groupMembers.collectAsState()
+        LaunchedEffect(showAddPlayerDialog) {
+            if (showAddPlayerDialog) {
+                viewModel.fetchGroupMembers()
+            }
+        }
         AddPlayerBottomSheet(
             onDismiss = { showAddPlayerDialog = false },
             onAddPlayer = { name ->
                 viewModel.addPlayer(name)
                 showAddPlayerDialog = false
             },
+            onSelectGroupMember = { member ->
+                viewModel.addPlayer(member.displayName, userId = member.userId)
+                showAddPlayerDialog = false
+            },
+            groupMembers = groupMembers,
+            seatedUserIds = players.mapNotNull { it.userId }.toSet(),
             savedNames = savedNames,
             existingNames = players.map { it.name }
         )
     }
 
-    if (showBuyInDialog && selectedPlayerForBuyIn != null) {
-        val currentPlayer = selectedPlayerForBuyIn!!
+    if (showBuyInDialog) {
+        val savedNames by viewModel.savedPlayerNames.collectAsState(initial = emptyList())
         BuyInBottomSheet(
-            playerName = currentPlayer.name,
+            initialPlayer = selectedPlayerForBuyIn,
+            availablePlayers = players,
+            savedNames = savedNames,
             onDismiss = {
                 showBuyInDialog = false
                 selectedPlayerForBuyIn = null
             },
-            onConfirm = { amount, note ->
-                val playerId = currentPlayer.id
-                viewModel.addBuyIn(playerId, amount, note) { success, errorMsg ->
+            onConfirm = { targetPlayerId, targetPlayerName, amount, note ->
+                viewModel.addBuyIn(
+                    playerId = targetPlayerId,
+                    amount = amount,
+                    note = note,
+                    playerName = targetPlayerName
+                ) { success, errorMsg ->
                     if (success) {
                         Toast.makeText(context, "Buy-in recorded successfully", Toast.LENGTH_SHORT).show()
                     } else if (errorMsg != null) {
@@ -342,22 +539,27 @@ fun TableDetailScreen(
                 showBuyInDialog = false
                 selectedPlayerForBuyIn = null
             },
-            viewModel = viewModel,
-            playerId = currentPlayer.id
+            viewModel = viewModel
         )
     }
 
-    if (showExitDialog && selectedPlayerForExit != null) {
-        val currentPlayer = selectedPlayerForExit!!
+    if (showExitDialog) {
+        val savedNames by viewModel.savedPlayerNames.collectAsState(initial = emptyList())
         ExitBottomSheet(
-            playerName = currentPlayer.name,
+            initialPlayer = selectedPlayerForExit,
+            availablePlayers = players,
+            savedNames = savedNames,
             onDismiss = {
                 showExitDialog = false
                 selectedPlayerForExit = null
             },
-            onConfirm = { amount, note ->
-                val playerId = currentPlayer.id
-                viewModel.addExitRecord(playerId, amount, note) { success, errorMsg ->
+            onConfirm = { targetPlayerId, targetPlayerName, amount, note ->
+                viewModel.addExitRecord(
+                    playerId = targetPlayerId,
+                    amount = amount,
+                    note = note,
+                    playerName = targetPlayerName
+                ) { success, errorMsg ->
                     if (success) {
                         Toast.makeText(context, "Exit recorded successfully", Toast.LENGTH_SHORT).show()
                     } else if (errorMsg != null) {
@@ -367,8 +569,7 @@ fun TableDetailScreen(
                 showExitDialog = false
                 selectedPlayerForExit = null
             },
-            viewModel = viewModel,
-            playerId = currentPlayer.id
+            viewModel = viewModel
         )
     }
     
@@ -442,6 +643,198 @@ fun TableDetailScreen(
             containerColor = FeltCard,
             shape = RoundedCornerShape(16.dp)
         )
+    }
+}
+
+@Composable
+fun CompactTableBar(
+    tableName: String,
+    status: String,
+    chipValue: Long? = null,
+    hasEntryFee: Boolean = false,
+    entryFee: Long? = null,
+    onClick: () -> Unit = {}
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 2.dp)
+            .clickable { onClick() },
+        color = FeltCard,
+        shape = RoundedCornerShape(10.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.5f)),
+        shadowElevation = 3.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
+                Text(
+                    text = "♠",
+                    color = Gold,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = tableName,
+                    color = Cream,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (hasEntryFee && entryFee != null && entryFee > 0) {
+                    Surface(
+                        color = Gold.copy(alpha = 0.15f),
+                        shape = RoundedCornerShape(6.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            text = "Fee: $$entryFee",
+                            color = Gold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (chipValue != null && chipValue > 0) {
+                    Text(
+                        text = "Chip: $$chipValue",
+                        color = Gold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                StatusBadge(status = status)
+            }
+        }
+    }
+}
+
+@Composable
+fun MyTableStatsCard(
+    avatarId: String,
+    name: String,
+    totalBuyIns: Long,
+    totalExits: Long,
+    netBalance: Long,
+    chipValue: Long?,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(16.dp)
+            .border(
+                width = 1.5.dp,
+                color = Gold.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(20.dp)
+            )
+            .animateContentSize(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = FeltCard
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "♠", color = Gold, fontSize = 18.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "MY TABLE STATS",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Cream,
+                    letterSpacing = 3.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // User Avatar & Name
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PokerAvatar(
+                    avatarId = avatarId,
+                    name = name,
+                    size = 44.dp
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = name,
+                        color = Cream,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Text(
+                        text = "PLAYER STATS",
+                        color = Gold,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.sp
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                HeroStat(
+                    label = "BUY-INS",
+                    value = formatAmount(totalBuyIns, chipValue),
+                    color = WinGreen
+                )
+                HeroStat(
+                    label = "EXITS",
+                    value = formatAmount(totalExits, chipValue),
+                    color = Amber80
+                )
+                val signFormatted = when {
+                    netBalance > 0 -> "+$$netBalance"
+                    netBalance < 0 -> "-$${Math.abs(netBalance)}"
+                    else -> "$0"
+                }
+                HeroStat(
+                    label = "NET BALANCE",
+                    value = signFormatted,
+                    color = when {
+                        netBalance > 0 -> WinGreen
+                        netBalance < 0 -> LoseRed
+                        else -> Cream
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -542,6 +935,8 @@ fun HorizontalPagerTabs(
     onAddPlayer: () -> Unit,
     onBuyInClick: (Player) -> Unit,
     onExitClick: (Player) -> Unit,
+    onDirectBuyInClick: () -> Unit = {},
+    onDirectExitClick: () -> Unit = {},
     players: List<Player>,
     buyIns: List<BuyIn>,
     exitRecords: List<ExitRecord>,
@@ -550,10 +945,14 @@ fun HorizontalPagerTabs(
     isTableActive: Boolean,
     tableHasEntryFee: Boolean = false,
     onPlayerClick: ((String) -> Unit)? = null,
-    onDeletePlayer: ((Player) -> Unit)? = null
+    onDeletePlayer: ((Player) -> Unit)? = null,
+    isHostOrAdmin: Boolean = true,
+    selectedTab: Int = 0,
+    onTabSelected: (Int) -> Unit = {},
+    playersListState: LazyListState = rememberLazyListState(),
+    historyListState: LazyListState = rememberLazyListState(),
+    resultsListState: LazyListState = rememberLazyListState()
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) }
-
     Column {
         Row(
             modifier = Modifier
@@ -564,19 +963,19 @@ fun HorizontalPagerTabs(
             TabButton(
                 text = "PLAYERS",
                 selected = selectedTab == 0,
-                onClick = { selectedTab = 0 },
+                onClick = { onTabSelected(0) },
                 modifier = Modifier.weight(1f)
             )
             TabButton(
                 text = "HISTORY",
                 selected = selectedTab == 1,
-                onClick = { selectedTab = 1 },
+                onClick = { onTabSelected(1) },
                 modifier = Modifier.weight(1f)
             )
             TabButton(
                 text = "RESULTS",
                 selected = selectedTab == 2,
-                onClick = { selectedTab = 2 },
+                onClick = { onTabSelected(2) },
                 modifier = Modifier.weight(1f)
             )
         }
@@ -596,24 +995,30 @@ fun HorizontalPagerTabs(
                     onAddPlayer = onAddPlayer,
                     onBuyInClick = onBuyInClick,
                     onExitClick = onExitClick,
+                    onDirectBuyInClick = onDirectBuyInClick,
+                    onDirectExitClick = onDirectExitClick,
                     onDeletePlayer = onDeletePlayer,
                     isTableActive = isTableActive,
                     tableHasEntryFee = tableHasEntryFee,
                     viewModel = viewModel,
-                    onPlayerClick = onPlayerClick
+                    onPlayerClick = onPlayerClick,
+                    isHostOrAdmin = isHostOrAdmin,
+                    listState = playersListState
                 )
                 1 -> HistoryTab(
                     buyIns = buyIns,
                     exitRecords = exitRecords,
                     players = players,
-                    viewModel = viewModel
+                    viewModel = viewModel,
+                    listState = historyListState
                 )
                 2 -> ResultsTab(
                     players = players,
                     buyIns = buyIns,
                     exitRecords = exitRecords,
                     viewModel = viewModel,
-                    tableHasEntryFee = tableHasEntryFee
+                    tableHasEntryFee = tableHasEntryFee,
+                    listState = resultsListState
                 )
             }
         }
@@ -629,11 +1034,15 @@ fun PlayersTab(
     onAddPlayer: () -> Unit,
     onBuyInClick: (Player) -> Unit,
     onExitClick: (Player) -> Unit,
+    onDirectBuyInClick: () -> Unit = {},
+    onDirectExitClick: () -> Unit = {},
     isTableActive: Boolean,
     tableHasEntryFee: Boolean = false,
     viewModel: com.bankpoker.app.viewmodel.TableDetailViewModel? = null,
     onPlayerClick: ((String) -> Unit)? = null,
-    onDeletePlayer: ((Player) -> Unit)? = null
+    onDeletePlayer: ((Player) -> Unit)? = null,
+    isHostOrAdmin: Boolean = true,
+    listState: LazyListState = rememberLazyListState()
 ) {
     fun balanceOf(playerId: String): Long {
         val buy = buyIns.filter { it.playerId == playerId }.sumOf { it.amount }
@@ -641,8 +1050,9 @@ fun PlayersTab(
         return buy - exit
     }
 
-    val sortedPlayersWithRank = remember(players, buyIns, exitRecords) {
-        players.sortedByDescending { balanceOf(it.id) }.mapIndexed { index, player ->
+    val deduplicatedPlayers = remember(players) { players.distinctBy { it.id } }
+    val sortedPlayersWithRank = remember(deduplicatedPlayers, buyIns, exitRecords) {
+        deduplicatedPlayers.sortedByDescending { balanceOf(it.id) }.mapIndexed { index, player ->
             Pair(player, index + 1)
         }
     }
@@ -657,6 +1067,45 @@ fun PlayersTab(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
+            if (isTableActive && isHostOrAdmin) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onDirectBuyInClick,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Gold,
+                            contentColor = Color.Black
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Record Buy-in", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = onDirectExitClick,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = FeltCard,
+                            contentColor = Gold
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Default.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp), tint = Gold)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Record Exit", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
             if (players.isNotEmpty()) {
                 OutlinedTextField(
                     value = searchQuery,
@@ -702,25 +1151,32 @@ fun PlayersTab(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "♠",
-                            fontSize = 64.sp,
-                            color = Gold.copy(alpha = 0.4f)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(32.dp)
+                    ) {
                         Text(
                             text = "No players yet",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Cream.copy(alpha = 0.7f),
-                            fontWeight = FontWeight.Medium
+                            color = Cream.copy(alpha = 0.6f),
+                            style = MaterialTheme.typography.bodyLarge
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Tap + to add players",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Cream.copy(alpha = 0.4f)
-                        )
+                        if (isTableActive && isHostOrAdmin) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Button(
+                                onClick = onAddPlayer,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Gold,
+                                    contentColor = Color.Black
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                            ) {
+                                Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Add Player", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            }
+                        }
                     }
                 }
             } else if (filteredPlayers.isEmpty()) {
@@ -736,34 +1192,35 @@ fun PlayersTab(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(filteredPlayers) { (player, rank) ->
+                    items(filteredPlayers, key = { it.first.id }) { (player, rank) ->
                         val balance = balanceOf(player.id)
 
                         PlayerCard(
                             player = player,
                             currentBalance = balance,
                             finalResult = -balance,
-                            onBuyInClick = { onBuyInClick(player) },
-                            onExitClick = { onExitClick(player) },
+                            onBuyInClick = if (isHostOrAdmin) { { onBuyInClick(player) } } else null,
+                            onExitClick = if (isHostOrAdmin) { { onExitClick(player) } } else null,
                             isTableActive = isTableActive,
                             rank = rank,
                             tableHasEntryFee = tableHasEntryFee,
-                            onToggleEntryFee = if (tableHasEntryFee && player.status == "PLAYING") {
+                            onToggleEntryFee = if (isHostOrAdmin && tableHasEntryFee && player.status == "PLAYING") {
                                 { viewModel?.toggleEntryFee(player.id, !player.entryFeePaid) }
                             } else null,
                             onPlayerClick = onPlayerClick,
-                            onDeleteClick = if (isTableActive && onDeletePlayer != null) { { onDeletePlayer(player) } } else null
+                            onDeleteClick = if (isTableActive && isHostOrAdmin && onDeletePlayer != null) { { onDeletePlayer(player) } } else null
                         )
                     }
                 }
             }
         }
 
-        if (isTableActive) {
+        if (isTableActive && isHostOrAdmin) {
             FloatingActionButton(
                 onClick = onAddPlayer,
                 modifier = Modifier
@@ -789,8 +1246,8 @@ fun PlayerCard(
     player: Player,
     currentBalance: Long,
     finalResult: Long,
-    onBuyInClick: () -> Unit,
-    onExitClick: () -> Unit,
+    onBuyInClick: (() -> Unit)? = null,
+    onExitClick: (() -> Unit)? = null,
     isTableActive: Boolean,
     rank: Int = 0,
     tableHasEntryFee: Boolean = false,
@@ -917,21 +1374,34 @@ fun PlayerCard(
                         )
                         if (tableHasEntryFee && player.status == "PLAYING") {
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "Entry Fee: ${if (player.entryFeePaid) "Paid" else "Unpaid"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (player.entryFeePaid) WinGreen else LoseRed,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = if (onToggleEntryFee != null) {
+                                    Modifier.clickable { onToggleEntryFee() }
+                                } else {
+                                    Modifier
+                                }
+                            ) {
+                                Text(
+                                    text = "Entry Fee: ",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Cream.copy(alpha = 0.6f)
+                                )
+                                Text(
+                                    text = if (player.entryFeePaid) "Paid" else "Unpaid",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (player.entryFeePaid) WinGreen else LoseRed,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         } else {
-
                             Spacer(modifier = Modifier.height(4.dp))
                             StatusBadge(status = player.status)
                         }
                     }
                 }
 
-                if (player.status == "PLAYING") {
+                if (player.status != "EXITED") {
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
                             text = "${if (currentBalance >= 0) "+" else ""}$currentBalance",
@@ -989,9 +1459,27 @@ fun PlayerCard(
                         textAlign = TextAlign.Center
                     )
                 }
+
+                if (isTableActive && onBuyInClick != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = onBuyInClick,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Gold,
+                            contentColor = Color.Black
+                        ),
+                        contentPadding = PaddingValues(vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Rebuy / Buy-in", fontWeight = FontWeight.Bold)
+                    }
+                }
             }
 
-            if (player.status == "PLAYING" && isTableActive) {
+            if (player.status == "PLAYING" && isTableActive && onBuyInClick != null && onExitClick != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1155,7 +1643,8 @@ fun HistoryTab(
     buyIns: List<BuyIn>,
     exitRecords: List<ExitRecord>,
     players: List<Player>,
-    viewModel: TableDetailViewModel
+    viewModel: TableDetailViewModel,
+    listState: LazyListState = rememberLazyListState()
 ) {
     var selectedTransactionForEdit by remember { mutableStateOf<TransactionItem?>(null) }
     var selectedTransactionForDelete by remember { mutableStateOf<TransactionItem?>(null) }
@@ -1210,11 +1699,12 @@ fun HistoryTab(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
         )
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(allTransactions) { transaction ->
+            items(allTransactions, key = { "${it.type}_${it.id}" }) { transaction ->
                 TransactionCard(
                     transaction = transaction,
                     onEdit = { selectedTransactionForEdit = transaction },
@@ -1351,14 +1841,17 @@ fun ResultsTab(
     buyIns: List<BuyIn>,
     exitRecords: List<ExitRecord>,
     viewModel: TableDetailViewModel,
-    tableHasEntryFee: Boolean = false
+    tableHasEntryFee: Boolean = false,
+    listState: LazyListState = rememberLazyListState()
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     
+    val deduplicatedPlayers = remember(players) { players.distinctBy { it.id } }
+
     // Calculate results for each player
-    val playerResults = remember(players, buyIns, exitRecords) {
-        players.map { player ->
+    val playerResults = remember(deduplicatedPlayers, buyIns, exitRecords) {
+        deduplicatedPlayers.map { player ->
             val totalBuyIns = buyIns.filter { it.playerId == player.id }.sumOf { it.amount }
             val totalExits = exitRecords.filter { it.playerId == player.id }.sumOf { it.amount }
             val netResult = totalExits - totalBuyIns
@@ -1372,9 +1865,10 @@ fun ResultsTab(
     }
     
     // Check if all players are exited
-    val allExited = players.all { it.status == "EXITED" } && players.isNotEmpty()
+    val allExited = deduplicatedPlayers.all { it.status == "EXITED" } && deduplicatedPlayers.isNotEmpty()
     
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1437,7 +1931,7 @@ fun ResultsTab(
         }
         
         // Player results
-        items(playerResults) { result ->
+        items(playerResults, key = { it.player.id }) { result ->
             PlayerResultCard(result = result, tableHasEntryFee = tableHasEntryFee)
         }
         
@@ -1587,16 +2081,117 @@ fun PlayerResultCard(
 fun AddPlayerBottomSheet(
     onDismiss: () -> Unit,
     onAddPlayer: (String) -> Unit,
+    onSelectGroupMember: ((com.bankpoker.app.data.remote.dto.GroupMemberDto) -> Unit)? = null,
+    groupMembers: List<com.bankpoker.app.data.remote.dto.GroupMemberDto> = emptyList(),
+    seatedUserIds: Set<String> = emptySet(),
     savedNames: List<String> = emptyList(),
     existingNames: List<String> = emptyList()
 ) {
     var playerName by remember { mutableStateOf("") }
+    var memberQuery by remember { mutableStateOf("") }
+    var showManualMode by remember(groupMembers.isEmpty()) { mutableStateOf(groupMembers.isEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val suggestions = savedNames
         .filter { it.contains(playerName, ignoreCase = true) && it.trim() != playerName.trim() }
         .take(8)
+
+    if (!showManualMode && groupMembers.isNotEmpty() && onSelectGroupMember != null) {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = FeltCard,
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(vertical = 12.dp)
+                        .width(40.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Gold.copy(alpha = 0.6f))
+                )
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "SELECT GROUP MEMBER",
+                    color = Gold,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 14.sp,
+                    letterSpacing = 1.5.sp
+                )
+                OutlinedTextField(
+                    value = memberQuery,
+                    onValueChange = { memberQuery = it },
+                    placeholder = { Text("Search by name or @username...", color = Cream.copy(alpha = 0.5f)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                val filteredMembers = groupMembers.filter { m ->
+                    memberQuery.isBlank() ||
+                        m.displayName.contains(memberQuery, ignoreCase = true) ||
+                        m.username.contains(memberQuery, ignoreCase = true)
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(filteredMembers, key = { it.userId }) { m ->
+                        val isSeated = seatedUserIds.contains(m.userId) ||
+                            existingNames.any { it.equals(m.displayName, ignoreCase = true) }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSeated) FeltBackground.copy(alpha = 0.4f) else FeltBackground,
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (isSeated) Gold.copy(alpha = 0.2f) else Gold.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isSeated) { onSelectGroupMember(m) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                PokerAvatar(avatarId = m.avatarId ?: "avatar_1", name = m.displayName, size = 36.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(m.displayName, color = Cream, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text("@${m.username}", color = Cream.copy(alpha = 0.6f), fontSize = 11.sp)
+                                }
+                                Text(
+                                    text = if (isSeated) "Seated" else "Seat",
+                                    color = if (isSeated) WinGreen else Gold,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = { showManualMode = true },
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Gold),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("+ Add Guest / New Player", color = Gold, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        return
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1720,12 +2315,15 @@ fun AddPlayerBottomSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BuyInBottomSheet(
-    playerName: String,
+    initialPlayer: Player? = null,
+    availablePlayers: List<Player> = emptyList(),
+    savedNames: List<String> = emptyList(),
     onDismiss: () -> Unit,
-    onConfirm: (Long, String?) -> Unit,
-    viewModel: TableDetailViewModel,
-    playerId: String
+    onConfirm: (targetPlayerId: String?, targetPlayerName: String, amount: Long, note: String?) -> Unit,
+    viewModel: TableDetailViewModel
 ) {
+    var selectedPlayer by remember(initialPlayer) { mutableStateOf(initialPlayer) }
+    var playerNameInput by remember(initialPlayer) { mutableStateOf(initialPlayer?.name ?: "") }
     var amount by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1733,12 +2331,30 @@ fun BuyInBottomSheet(
     var playerExits by remember { mutableStateOf(0L) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    LaunchedEffect(playerId) {
-        playerBuyIns = viewModel.getPlayerTotalBuyIns(playerId)
-        playerExits = viewModel.getPlayerTotalExits(playerId)
+    LaunchedEffect(selectedPlayer?.id) {
+        val pId = selectedPlayer?.id
+        if (pId != null) {
+            playerBuyIns = viewModel.getPlayerTotalBuyIns(pId)
+            playerExits = viewModel.getPlayerTotalExits(pId)
+        } else {
+            playerBuyIns = 0L
+            playerExits = 0L
+        }
     }
 
     val currentBal = playerBuyIns - playerExits
+
+    val filteredSuggestions = remember(playerNameInput, availablePlayers, savedNames) {
+        val seatedNames = availablePlayers.map { it.name }
+        val allNames = (seatedNames + savedNames).distinct()
+        if (playerNameInput.isBlank()) {
+            availablePlayers.map { it.name }
+        } else {
+            allNames.filter {
+                it.contains(playerNameInput, ignoreCase = true) && !it.equals(playerNameInput, ignoreCase = true)
+            }.take(6)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1754,57 +2370,143 @@ fun BuyInBottomSheet(
                 .padding(bottom = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            SectionHeader(title = "ADD BUY-IN: ${playerName.uppercase()}", suit = "♠")
+            val titleText = if (selectedPlayer != null) {
+                "ADD BUY-IN: ${selectedPlayer!!.name.uppercase()}"
+            } else if (playerNameInput.isNotBlank()) {
+                "ADD BUY-IN: ${playerNameInput.uppercase()}"
+            } else {
+                "RECORD BUY-IN"
+            }
+            SectionHeader(title = titleText, suit = "♠")
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Player balance card
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Gold.copy(alpha = 0.3f), RoundedCornerShape(14.dp)),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = FeltBackground)
-            ) {
-                Row(
+            if (initialPlayer == null) {
+                OutlinedTextField(
+                    value = playerNameInput,
+                    onValueChange = { input ->
+                        playerNameInput = input
+                        val match = availablePlayers.find { it.name.equals(input.trim(), ignoreCase = true) }
+                        selectedPlayer = match
+                        if (error != null) error = null
+                    },
+                    label = { Text("Player Name", color = Cream.copy(alpha = 0.7f)) },
+                    placeholder = { Text("Enter name or pick below", color = Cream.copy(alpha = 0.4f)) },
+                    singleLine = true,
+                    isError = error != null && playerNameInput.isBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Gold,
+                        unfocusedBorderColor = Gold.copy(alpha = 0.4f),
+                        focusedTextColor = Cream,
+                        unfocusedTextColor = Cream,
+                        cursorColor = Gold,
+                        focusedContainerColor = FeltBackground,
+                        unfocusedContainerColor = FeltBackground
+                    )
+                )
+
+                if (filteredSuggestions.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filteredSuggestions.forEach { name ->
+                            val isSeated = availablePlayers.any { it.name.equals(name, ignoreCase = true) }
+                            SuggestionChip(
+                                onClick = {
+                                    playerNameInput = name
+                                    selectedPlayer = availablePlayers.find { it.name.equals(name, ignoreCase = true) }
+                                },
+                                label = {
+                                    Text(
+                                        text = if (isSeated) name else "$name (new)",
+                                        color = if (isSeated) Cream else Gold
+                                    )
+                                },
+                                colors = SuggestionChipDefaults.suggestionChipColors(containerColor = FeltBackground),
+                                border = SuggestionChipDefaults.suggestionChipBorder(
+                                    enabled = true,
+                                    borderColor = if (isSeated) Gold.copy(alpha = 0.4f) else Gold.copy(alpha = 0.7f)
+                                )
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (selectedPlayer != null) {
+                Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .border(1.dp, Gold.copy(alpha = 0.3f), RoundedCornerShape(14.dp)),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FeltBackground)
                 ) {
-                    Column {
-                        Text(
-                            text = "PLAYER",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Cream.copy(alpha = 0.6f)
-                        )
-                        Text(
-                            text = playerName,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Cream,
-                            fontWeight = FontWeight.Bold
-                        )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "PLAYER",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Cream.copy(alpha = 0.6f)
+                            )
+                            Text(
+                                text = selectedPlayer!!.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Cream,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = "CURRENT BALANCE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Cream.copy(alpha = 0.6f)
+                            )
+                            Text(
+                                text = "$currentBal chips",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Gold,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            text = "CURRENT BALANCE",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Cream.copy(alpha = 0.6f)
-                        )
-                        Text(
-                            text = "$currentBal chips",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Gold,
-                            fontWeight = FontWeight.Bold
-                        )
+                }
+            } else if (playerNameInput.isNotBlank()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Gold.copy(alpha = 0.3f), RoundedCornerShape(14.dp)),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FeltBackground)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PokerAvatar(avatarId = null, name = playerNameInput.trim(), size = 36.dp)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(playerNameInput.trim(), color = Cream, fontWeight = FontWeight.Bold)
+                            Text("New player • Will auto-seat at table", color = Gold, style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Big Total Display
             Text(
                 text = "TOTAL BUY-IN",
                 style = MaterialTheme.typography.labelSmall,
@@ -1821,7 +2523,6 @@ fun BuyInBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Poker Chip Selector
             Text(
                 text = "TAP CHIPS TO ADD",
                 style = MaterialTheme.typography.labelSmall,
@@ -1905,12 +2606,17 @@ fun BuyInBottomSheet(
             GoldGradientButton(
                 text = "CONFIRM BUY-IN",
                 onClick = {
+                    val targetName = (selectedPlayer?.name ?: playerNameInput).trim()
+                    if (targetName.isBlank()) {
+                        error = "Please enter or select a player name"
+                        return@GoldGradientButton
+                    }
                     val amountLong = amount.toLongOrNull()
                     if (amountLong == null || amountLong <= 0) {
                         error = "Amount must be greater than zero"
                         return@GoldGradientButton
                     }
-                    onConfirm(amountLong, note.ifBlank { null })
+                    onConfirm(selectedPlayer?.id, targetName, amountLong, note.ifBlank { null })
                 }
             )
         }
@@ -1920,12 +2626,15 @@ fun BuyInBottomSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExitBottomSheet(
-    playerName: String,
+    initialPlayer: Player? = null,
+    availablePlayers: List<Player> = emptyList(),
+    savedNames: List<String> = emptyList(),
     onDismiss: () -> Unit,
-    onConfirm: (Long, String?) -> Unit,
-    viewModel: TableDetailViewModel,
-    playerId: String
+    onConfirm: (targetPlayerId: String?, targetPlayerName: String, amount: Long, note: String?) -> Unit,
+    viewModel: TableDetailViewModel
 ) {
+    var selectedPlayer by remember(initialPlayer) { mutableStateOf(initialPlayer) }
+    var playerNameInput by remember(initialPlayer) { mutableStateOf(initialPlayer?.name ?: "") }
     var amount by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1933,14 +2642,32 @@ fun ExitBottomSheet(
     var playerExits by remember { mutableStateOf(0L) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     
-    LaunchedEffect(playerId) {
-        playerBuyIns = viewModel.getPlayerTotalBuyIns(playerId)
-        playerExits = viewModel.getPlayerTotalExits(playerId)
+    LaunchedEffect(selectedPlayer?.id) {
+        val pId = selectedPlayer?.id
+        if (pId != null) {
+            playerBuyIns = viewModel.getPlayerTotalBuyIns(pId)
+            playerExits = viewModel.getPlayerTotalExits(pId)
+        } else {
+            playerBuyIns = 0L
+            playerExits = 0L
+        }
     }
     
     val currentBal = playerBuyIns - playerExits
     val exitAmountNum = amount.toLongOrNull() ?: 0L
     val simulatedNet = (playerExits + exitAmountNum) - playerBuyIns
+
+    val filteredSuggestions = remember(playerNameInput, availablePlayers, savedNames) {
+        val seatedNames = availablePlayers.map { it.name }
+        val allNames = (seatedNames + savedNames).distinct()
+        if (playerNameInput.isBlank()) {
+            availablePlayers.map { it.name }
+        } else {
+            allNames.filter {
+                it.contains(playerNameInput, ignoreCase = true) && !it.equals(playerNameInput, ignoreCase = true)
+            }.take(6)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1956,63 +2683,149 @@ fun ExitBottomSheet(
                 .padding(bottom = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            SectionHeader(title = "RECORD EXIT: ${playerName.uppercase()}", suit = "♠")
+            val titleText = if (selectedPlayer != null) {
+                "RECORD EXIT: ${selectedPlayer!!.name.uppercase()}"
+            } else if (playerNameInput.isNotBlank()) {
+                "RECORD EXIT: ${playerNameInput.uppercase()}"
+            } else {
+                "RECORD EXIT"
+            }
+            SectionHeader(title = titleText, suit = "♠")
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Player career & exit summary card
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Gold.copy(alpha = 0.35f), RoundedCornerShape(14.dp)),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = FeltBackground)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Total Buy-ins: $playerBuyIns",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Cream.copy(alpha = 0.7f)
-                        )
-                        Text(
-                            text = "Previous Exits: $playerExits",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Cream.copy(alpha = 0.7f)
-                        )
-                    }
+            if (initialPlayer == null) {
+                OutlinedTextField(
+                    value = playerNameInput,
+                    onValueChange = { input ->
+                        playerNameInput = input
+                        val match = availablePlayers.find { it.name.equals(input.trim(), ignoreCase = true) }
+                        selectedPlayer = match
+                        if (error != null) error = null
+                    },
+                    label = { Text("Player Name", color = Cream.copy(alpha = 0.7f)) },
+                    placeholder = { Text("Enter name or pick below", color = Cream.copy(alpha = 0.4f)) },
+                    singleLine = true,
+                    isError = error != null && playerNameInput.isBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Gold,
+                        unfocusedBorderColor = Gold.copy(alpha = 0.4f),
+                        focusedTextColor = Cream,
+                        unfocusedTextColor = Cream,
+                        cursorColor = Gold,
+                        focusedContainerColor = FeltBackground,
+                        unfocusedContainerColor = FeltBackground
+                    )
+                )
+
+                if (filteredSuggestions.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filteredSuggestions.forEach { name ->
+                            val isSeated = availablePlayers.any { it.name.equals(name, ignoreCase = true) }
+                            SuggestionChip(
+                                onClick = {
+                                    playerNameInput = name
+                                    selectedPlayer = availablePlayers.find { it.name.equals(name, ignoreCase = true) }
+                                },
+                                label = {
+                                    Text(
+                                        text = if (isSeated) name else "$name (new)",
+                                        color = if (isSeated) Cream else Gold
+                                    )
+                                },
+                                colors = SuggestionChipDefaults.suggestionChipColors(containerColor = FeltBackground),
+                                border = SuggestionChipDefaults.suggestionChipBorder(
+                                    enabled = true,
+                                    borderColor = if (isSeated) Gold.copy(alpha = 0.4f) else Gold.copy(alpha = 0.7f)
+                                )
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (selectedPlayer != null) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Gold.copy(alpha = 0.35f), RoundedCornerShape(14.dp)),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FeltBackground)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Total Buy-ins: $playerBuyIns",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Cream.copy(alpha = 0.7f)
+                            )
+                            Text(
+                                text = "Previous Exits: $playerExits",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Cream.copy(alpha = 0.7f)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Current Chips: $currentBal",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Gold,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Net: ${if (simulatedNet >= 0) "+" else ""}$simulatedNet",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (simulatedNet >= 0) WinGreen else LoseRed,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            } else if (playerNameInput.isNotBlank()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Gold.copy(alpha = 0.35f), RoundedCornerShape(14.dp)),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FeltBackground)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Current Chips: $currentBal",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Gold,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Net: ${if (simulatedNet >= 0) "+" else ""}$simulatedNet",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (simulatedNet >= 0) WinGreen else LoseRed,
-                            fontWeight = FontWeight.Bold
-                        )
+                        PokerAvatar(avatarId = null, name = playerNameInput.trim(), size = 36.dp)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(playerNameInput.trim(), color = Cream, fontWeight = FontWeight.Bold)
+                            Text("New player • Will auto-seat & record exit", color = Gold, style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Big Exit Display
             Text(
                 text = "EXIT AMOUNT",
                 style = MaterialTheme.typography.labelSmall,
@@ -2029,7 +2842,6 @@ fun ExitBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Chip Selector for exit
             ChipSelector(
                 onAddAmount = { add ->
                     val current = amount.toLongOrNull() ?: 0L
@@ -2105,12 +2917,17 @@ fun ExitBottomSheet(
             GoldGradientButton(
                 text = "SAVE EXIT",
                 onClick = {
+                    val targetName = (selectedPlayer?.name ?: playerNameInput).trim()
+                    if (targetName.isBlank()) {
+                        error = "Please enter or select a player name"
+                        return@GoldGradientButton
+                    }
                     val amountLong = amount.toLongOrNull()
                     if (amountLong == null || amountLong < 0) {
                         error = "Amount must be zero or positive"
                         return@GoldGradientButton
                     }
-                    onConfirm(amountLong, note.ifBlank { null })
+                    onConfirm(selectedPlayer?.id, targetName, amountLong, note.ifBlank { null })
                 }
             )
         }
@@ -2133,7 +2950,9 @@ fun formatTimestamp(timestamp: Long): String {
 data class Settlement(
     val fromPlayer: String,
     val toPlayer: String,
-    val amount: Long
+    val amount: Long,
+    val id: String = "",
+    val isPaid: Boolean = false
 )
 
 @Composable
@@ -2552,44 +3371,46 @@ fun EditTransactionBottomSheet(
     viewModel: TableDetailViewModel,
     onDismiss: () -> Unit
 ) {
-    var amount by remember { mutableStateOf(transaction.amount.toString()) }
-    var note by remember { mutableStateOf(transaction.note ?: "") }
+    val isBuyIn = transaction.type.equals("Buy-in", ignoreCase = true)
+    var amount by remember(transaction.id) { mutableStateOf(transaction.amount.toString()) }
+    var note by remember(transaction.id) { mutableStateOf(transaction.note ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val amountLong = amount.toLongOrNull() ?: 0L
-    val isValid = amountLong > 0L
+    val isValid = if (isBuyIn) amountLong > 0L else amount.isNotBlank() && amountLong >= 0L
+    val formattedAmount = remember(amount) {
+        val parsed = amount.toLongOrNull()
+        if (parsed != null) java.text.NumberFormat.getNumberInstance(java.util.Locale.US).format(parsed) else "0"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = FeltCard,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 12.dp)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(Gold.copy(alpha = 0.6f))
-            )
-        }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Gold) },
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 8.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             SectionHeader(
-                title = "EDIT ${transaction.type.uppercase()}",
-                suit = if (transaction.type == "Buy-in") "♠" else "♦"
+                title = if (isBuyIn) "EDIT BUY-IN" else "EDIT EXIT",
+                suit = if (isBuyIn) "♠" else "♦"
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = FeltBackground.copy(alpha = 0.6f))
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Gold.copy(alpha = 0.3f), RoundedCornerShape(14.dp)),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = FeltBackground)
             ) {
                 Row(
                     modifier = Modifier
@@ -2600,25 +3421,77 @@ fun EditTransactionBottomSheet(
                 ) {
                     Column {
                         Text(
-                            text = "Player",
+                            text = "PLAYER",
                             color = Cream.copy(alpha = 0.6f),
                             style = MaterialTheme.typography.labelSmall
                         )
                         Text(
                             text = transaction.playerName,
                             color = Cream,
-                            style = MaterialTheme.typography.bodyLarge,
+                            style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    Text(
-                        text = transaction.type,
-                        color = if (transaction.type == "Buy-in") Green80 else Amber80,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    Surface(
+                        color = (if (isBuyIn) Green80 else Amber80).copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            (if (isBuyIn) Green80 else Amber80).copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Text(
+                            text = if (isBuyIn) "BUY-IN" else "EXIT",
+                            color = if (isBuyIn) Green80 else Amber80,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = if (isBuyIn) "TOTAL BUY-IN" else "TOTAL EXIT",
+                style = MaterialTheme.typography.labelSmall,
+                color = Gold.copy(alpha = 0.75f),
+                letterSpacing = 1.5.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "$formattedAmount CHIPS",
+                style = MaterialTheme.typography.headlineMedium,
+                color = Gold,
+                fontWeight = FontWeight.ExtraBold
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = "TAP CHIPS TO ADD",
+                style = MaterialTheme.typography.labelSmall,
+                color = Cream.copy(alpha = 0.6f),
+                letterSpacing = 1.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            ChipSelector(
+                onAddAmount = { add ->
+                    val current = amount.toLongOrNull() ?: 0L
+                    amount = (current + add).toString()
+                    if (error != null) error = null
+                },
+                onRemoveLast = {
+                    val current = amount.toLongOrNull() ?: 0L
+                    val updated = maxOf(0L, current - 100L)
+                    amount = if (updated == 0L) "" else updated.toString()
+                },
+                onClear = {
+                    amount = ""
+                }
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -2628,18 +3501,19 @@ fun EditTransactionBottomSheet(
                     amount = input.filter { it.isDigit() }
                     error = null
                 },
-                label = { Text("Chip Amount", color = Gold) },
+                label = { Text("Custom Amount", color = Cream.copy(alpha = 0.7f)) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 isError = error != null,
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Cream,
                     unfocusedTextColor = Cream,
                     focusedBorderColor = Gold,
-                    unfocusedBorderColor = Gold.copy(alpha = 0.5f),
-                    focusedLabelColor = Gold,
-                    unfocusedLabelColor = Cream.copy(alpha = 0.7f),
-                    cursorColor = Gold
+                    unfocusedBorderColor = Gold.copy(alpha = 0.4f),
+                    cursorColor = Gold,
+                    focusedContainerColor = FeltBackground,
+                    unfocusedContainerColor = FeltBackground
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
@@ -2648,113 +3522,79 @@ fun EditTransactionBottomSheet(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = error!!,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall
+                    color = LoseRed,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.align(Alignment.Start)
                 )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(20L, 50L, 100L, 200L, 500L).forEach { value ->
-                    SuggestionChip(
-                        onClick = { amount = value.toString() },
-                        label = { Text("+$value", color = Gold, fontWeight = FontWeight.Bold) },
-                        colors = SuggestionChipDefaults.suggestionChipColors(
-                            containerColor = FeltBackground.copy(alpha = 0.8f)
-                        ),
-                        border = SuggestionChipDefaults.suggestionChipBorder(
-                            enabled = true,
-                            borderColor = Gold.copy(alpha = 0.4f)
-                        )
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
             OutlinedTextField(
                 value = note,
                 onValueChange = { note = it },
-                label = { Text("Note (optional)", color = Gold.copy(alpha = 0.8f)) },
+                label = { Text("Note (optional)", color = Cream.copy(alpha = 0.7f)) },
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Cream,
                     unfocusedTextColor = Cream,
                     focusedBorderColor = Gold,
                     unfocusedBorderColor = Gold.copy(alpha = 0.4f),
-                    focusedLabelColor = Gold,
-                    unfocusedLabelColor = Cream.copy(alpha = 0.6f),
-                    cursorColor = Gold
+                    cursorColor = Gold,
+                    focusedContainerColor = FeltBackground,
+                    unfocusedContainerColor = FeltBackground
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            GoldGradientButton(
+                text = "SAVE CHANGES",
+                onClick = {
+                    if (!isValid) {
+                        error = if (isBuyIn) "Amount must be greater than zero" else "Amount must be zero or greater"
+                        return@GoldGradientButton
+                    }
+
+                    if (isBuyIn) {
+                        viewModel.updateBuyIn(
+                            BuyIn(
+                                id = transaction.id,
+                                tableId = transaction.tableId,
+                                playerId = transaction.playerId,
+                                amount = amountLong,
+                                note = note.ifBlank { null },
+                                createdAt = transaction.timestamp
+                            )
+                        )
+                    } else {
+                        viewModel.updateExitRecord(
+                            ExitRecord(
+                                id = transaction.id,
+                                tableId = transaction.tableId,
+                                playerId = transaction.playerId,
+                                amount = amountLong,
+                                note = note.ifBlank { null },
+                                createdAt = transaction.timestamp
+                            )
+                        )
+                    }
+                    onDismiss()
+                }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(12.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.45f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Cream),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedButton(
-                    onClick = onDismiss,
-                    shape = RoundedCornerShape(12.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Gold.copy(alpha = 0.6f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = Cream
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Cancel", fontWeight = FontWeight.Bold)
-                }
-
-                Button(
-                    onClick = {
-                        if (!isValid) {
-                            error = "Amount must be greater than zero"
-                            return@Button
-                        }
-
-                        if (transaction.type == "Buy-in") {
-                            viewModel.updateBuyIn(
-                                BuyIn(
-                                    id = transaction.id,
-                                    tableId = transaction.tableId,
-                                    playerId = transaction.playerId,
-                                    amount = amountLong,
-                                    note = note.ifBlank { null },
-                                    createdAt = transaction.timestamp
-                                )
-                            )
-                        } else {
-                            viewModel.updateExitRecord(
-                                ExitRecord(
-                                    id = transaction.id,
-                                    tableId = transaction.tableId,
-                                    playerId = transaction.playerId,
-                                    amount = amountLong,
-                                    note = note.ifBlank { null },
-                                    createdAt = transaction.timestamp
-                                )
-                            )
-                        }
-                        onDismiss()
-                    },
-                    enabled = isValid,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Gold,
-                        contentColor = Color.Black
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Save Changes", fontWeight = FontWeight.Bold)
-                }
+                Text("Cancel", fontWeight = FontWeight.Bold)
             }
         }
     }

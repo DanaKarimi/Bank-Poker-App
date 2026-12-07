@@ -118,6 +118,44 @@ class PokerRepository(
         database?.outboxDao()?.updateOperation(record)
     }
 
+    fun getPendingOutboxCountFlow(): Flow<Int> {
+        return database?.outboxDao()?.getPendingCount() ?: kotlinx.coroutines.flow.flowOf(0)
+    }
+
+    suspend fun getPendingOutboxCount(): Int {
+        return database?.outboxDao()?.getPendingOperations()?.size ?: 0
+    }
+
+    suspend fun findPendingOutboxByTargetId(targetId: String, operationTypes: Set<String>): com.bankpoker.app.data.local.entity.OutboxRecord? {
+        return database?.outboxDao()?.getPendingOperations()?.firstOrNull {
+            it.targetId == targetId && operationTypes.contains(it.operationType)
+        }
+    }
+
+    suspend fun saveSyncIdMapping(localId: String, serverId: String, entityType: String) {
+        if (localId.isBlank() || serverId.isBlank() || localId == serverId) return
+        database?.syncIdMapDao()?.upsert(
+            com.bankpoker.app.data.local.entity.SyncIdMapEntity(
+                localId = localId,
+                serverId = serverId,
+                entityType = entityType
+            )
+        )
+    }
+
+    suspend fun resolveServerId(localOrServerId: String): String {
+        if (localOrServerId.isBlank()) return localOrServerId
+        return database?.syncIdMapDao()?.getServerId(localOrServerId) ?: localOrServerId
+    }
+
+    suspend fun cacheGroupMembers(groupId: String, members: List<com.bankpoker.app.data.local.entity.CachedGroupMember>) {
+        database?.cachedGroupMemberDao()?.replaceGroupMembers(groupId, members)
+    }
+
+    suspend fun getCachedGroupMembers(groupId: String): List<com.bankpoker.app.data.local.entity.CachedGroupMember> {
+        return database?.cachedGroupMemberDao()?.getMembersByGroupId(groupId) ?: emptyList()
+    }
+
 
     // Player operations
     fun getPlayersByTableId(tableId: String): Flow<List<Player>> = playerDao.getPlayersByTableId(tableId)
@@ -302,9 +340,18 @@ class PokerRepository(
 
     fun getTablesByGroupId(groupId: String): Flow<List<PokerTable>> = pokerTableDao.getTablesByGroupId(groupId)
 
+    suspend fun cacheGroupTables(tables: List<PokerTable>) {
+        pokerTableDao.insertTables(tables)
+    }
+
     fun getBalancesByGroupId(groupId: String): Flow<List<GroupBalance>> = groupBalanceDao.getBalancesByGroupId(groupId)
 
     suspend fun getBalancesByGroupIdOnce(groupId: String): List<GroupBalance> = groupBalanceDao.getBalancesByGroupIdOnce(groupId)
+
+    suspend fun replaceGroupBalances(groupId: String, balances: List<GroupBalance>) {
+        groupBalanceDao.deleteBalancesByGroupId(groupId)
+        groupBalanceDao.insertBalances(balances)
+    }
 
     fun getPaymentsByGroupId(groupId: String): Flow<List<Payment>> = paymentDao.getPaymentsByGroupId(groupId)
 
@@ -323,6 +370,7 @@ class PokerRepository(
 
         // Insert Entry Fee records if table has entry fee
         if (table.hasEntryFee && table.entryFee != null && table.entryFee > 0) {
+            entryFeeRecordDao.deleteEntryFeeRecordsByTableId(table.id)
             val feeRecords = players.map { p ->
                 EntryFeeRecord(
                     id = UUID.randomUUID().toString(),
@@ -412,6 +460,13 @@ class PokerRepository(
         applyToGroupBalance(existing.groupId, existing.toPlayer, existing.amount)
     }
 
+    suspend fun getPaymentById(paymentId: String): Payment? = paymentDao.getPaymentById(paymentId)
+
+    suspend fun replaceGroupPayments(groupId: String, payments: List<Payment>) {
+        paymentDao.deletePaymentsByGroupId(groupId)
+        paymentDao.insertPayments(payments)
+    }
+
     // Entry Fee Records operations
     fun getEntryFeeRecordsByGroupId(groupId: String): Flow<List<EntryFeeRecord>> =
         entryFeeRecordDao.getEntryFeeRecordsByGroupId(groupId)
@@ -429,6 +484,15 @@ class PokerRepository(
 
     suspend fun markEntryFeeRecordPaid(id: String) {
         entryFeeRecordDao.updateEntryFeeRecordPaid(id, true)
+    }
+
+    suspend fun insertOrUpdateEntryFeeRecords(records: List<EntryFeeRecord>) {
+        entryFeeRecordDao.insertEntryFeeRecords(records)
+    }
+
+    suspend fun replaceGroupEntryFeeRecords(groupId: String, records: List<EntryFeeRecord>) {
+        entryFeeRecordDao.deleteEntryFeeRecordsByGroupId(groupId)
+        entryFeeRecordDao.insertEntryFeeRecords(records)
     }
 
     // Backup & Restore operations

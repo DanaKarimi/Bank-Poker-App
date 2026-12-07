@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require('crypto');
 const { run, get, all } = require('../database/db');
 const { authenticateToken } = require('../middleware/auth');
+const { idempotencyGuard } = require('../middleware/idempotency');
 const { generateInviteCode } = require('../utils/helpers');
 const { emitToTable, emitToGroup } = require('../socket');
 const { sendNotification } = require('../services/notifications');
@@ -15,8 +16,10 @@ async function canManageTable(userId, role, table) {
     if (role === 'SUPER_ADMIN') return true;
     if (table.creator_user_id && table.creator_user_id === userId) return true;
     if (table.group_id) {
-        const group = await get('SELECT owner_user_id FROM groups WHERE id = ?', [table.group_id]);
-        if (group && group.owner_user_id === userId) return true;
+        const group = await get('SELECT * FROM groups WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [table.group_id, table.group_id]);
+        if (group && (group.owner_user_id === userId || group.created_by === userId)) return true;
+        const membership = await get('SELECT * FROM group_members WHERE user_id = ? AND (group_id = ? OR group_id = ?)', [userId, table.group_id, group ? group.id : table.group_id]);
+        if (membership && (membership.role === 'ADMIN' || membership.role === 'SUPER_ADMIN')) return true;
     }
     return false;
 }
@@ -40,9 +43,9 @@ async function generateUniqueTableCode() {
  * POST /api/tables/quick
  * Create a Quick Table (group_id is NULL, code is NULL until published)
  */
-router.post('/quick', authenticateToken, async (req, res) => {
+router.post('/quick', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
-        const { name, chipValue, entryFee, playerNames = [] } = req.body;
+        const { name, chipValue, entryFee } = req.body;
         const userId = req.user.id;
 
         if (!name || !name.trim()) {
@@ -51,7 +54,8 @@ router.post('/quick', authenticateToken, async (req, res) => {
 
         const tableId = crypto.randomUUID();
         const now = Date.now();
-        const numChipValue = chipValue != null && !isNaN(Number(chipValue)) ? Number(chipValue) : null;
+        const rawChipValue = chipValue != null ? chipValue : (req.body.default_buy_in != null ? req.body.default_buy_in : req.body.defaultBuyIn);
+        const numChipValue = rawChipValue != null && !isNaN(Number(rawChipValue)) ? Number(rawChipValue) : null;
         const numEntryFee = entryFee != null && !isNaN(Number(entryFee)) ? Number(entryFee) : null;
         const hasEntryFee = numEntryFee != null && numEntryFee > 0 ? 1 : 0;
 
@@ -63,18 +67,31 @@ router.post('/quick', authenticateToken, async (req, res) => {
         );
 
         // Add initial players if provided
+        let namesToProcess = [];
+        if (Array.isArray(req.body.playerNames)) {
+            namesToProcess = req.body.playerNames;
+        } else if (Array.isArray(req.body.players)) {
+            namesToProcess = req.body.players;
+        } else if (typeof req.body.playerNames === 'string') {
+            namesToProcess = req.body.playerNames.split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
+        } else if (req.body.playerName) {
+            namesToProcess = [req.body.playerName];
+        } else if (req.body.player_name) {
+            namesToProcess = [req.body.player_name];
+        }
+
         const createdPlayers = [];
-        if (Array.isArray(playerNames)) {
-            for (const pName of playerNames) {
-                if (pName && pName.trim()) {
-                    const pId = crypto.randomUUID();
-                    await run(
-                        `INSERT INTO players (id, table_id, user_id, name, status, created_at, server_id, updated_at, is_synced, is_deleted)
-                         VALUES (?, ?, NULL, ?, 'ACTIVE', ?, ?, ?, 1, 0)`,
-                        [pId, tableId, pName.trim(), now, pId, now]
-                    );
-                    createdPlayers.push({ id: pId, name: pName.trim() });
-                }
+        for (const p of namesToProcess) {
+            const pName = typeof p === 'string' ? p.trim() : (p?.name || p?.playerName || '').trim();
+            if (pName) {
+                const pId = crypto.randomUUID();
+                const pUserId = (p?.userId || p?.user_id) || (pName.toLowerCase() === req.user.username?.toLowerCase() ? userId : null);
+                await run(
+                    `INSERT INTO players (id, table_id, user_id, name, status, created_at, server_id, updated_at, is_synced, is_deleted)
+                     VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 1, 0)`,
+                    [pId, tableId, pUserId, pName, now, pId, now]
+                );
+                createdPlayers.push({ id: pId, name: pName, userId: pUserId });
             }
         }
 
@@ -87,10 +104,16 @@ router.post('/quick', authenticateToken, async (req, res) => {
                 name: name.trim(),
                 code: null, // Code remains NULL and hidden until published
                 chip_value: numChipValue,
+                chipValue: numChipValue,
                 has_entry_fee: Boolean(hasEntryFee),
                 entry_fee: numEntryFee,
                 status: 'ACTIVE',
                 creator_user_id: userId,
+                creatorUserId: userId,
+                host_id: userId,
+                hostId: userId,
+                isHost: true,
+                isQuickTable: true,
                 created_at: now,
                 published_at: null,
                 players: createdPlayers
@@ -109,10 +132,11 @@ router.post('/quick', authenticateToken, async (req, res) => {
 router.post('/:id/publish', authenticateToken, async (req, res) => {
     try {
         const tableId = req.params.id;
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
         }
+        const resolvedTableId = table.id;
 
         const isAllowed = await canManageTable(req.user.id, req.user.role, table);
         if (!isAllowed) {
@@ -127,9 +151,9 @@ router.post('/:id/publish', authenticateToken, async (req, res) => {
 
         await run(
             `UPDATE tables 
-             SET code = ?, published_at = COALESCE(published_at, ?), updated_at = ?
+             SET code = ?, published_at = COALESCE(published_at, ?), updated_at = ? 
              WHERE id = ?`,
-            [code, now, now, tableId]
+            [code, now, now, resolvedTableId]
         );
 
         const publishedData = { tableId, code, publishedAt: table.published_at || now };
@@ -202,10 +226,10 @@ router.get('/by-code/:code', async (req, res) => {
 });
 
 /**
- * POST /api/tables/create
+ * POST /api/tables/create & POST /api/tables
  * Create a new table inside a group with member player IDs and manual new player names
  */
-router.post('/create', authenticateToken, async (req, res) => {
+const handleCreateTable = async (req, res) => {
     try {
         const { groupId, name, chipValue, entryFee, memberPlayerIds = [], newPlayerNames = [] } = req.body;
         const userId = req.user.id;
@@ -255,6 +279,15 @@ router.post('/create', authenticateToken, async (req, res) => {
                         [pId, tableId, sourcePlayer.user_id || null, sourcePlayer.name, now, pId, now]
                     );
                     createdPlayers.push({ id: pId, name: sourcePlayer.name, userId: sourcePlayer.user_id });
+
+                    if (hasEntryFee && numEntryFee > 0 && groupId) {
+                        const efId = crypto.randomUUID();
+                        await run(
+                            `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                            [efId, groupId, tableId, name.trim(), sourcePlayer.name, numEntryFee, now, efId, now]
+                        );
+                    }
                 }
             }
         }
@@ -270,6 +303,15 @@ router.post('/create', authenticateToken, async (req, res) => {
                         [pId, tableId, pName.trim(), now, pId, now]
                     );
                     createdPlayers.push({ id: pId, name: pName.trim(), userId: null });
+
+                    if (hasEntryFee && numEntryFee > 0 && groupId) {
+                        const efId = crypto.randomUUID();
+                        await run(
+                            `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                            [efId, groupId, tableId, name.trim(), pName.trim(), numEntryFee, now, efId, now]
+                        );
+                    }
                 }
             }
         }
@@ -307,6 +349,7 @@ router.post('/create', authenticateToken, async (req, res) => {
         return res.status(201).json({
             message: 'Table created successfully',
             tableId,
+            id: tableId,
             code,
             table: tablePayload,
             players: createdPlayers
@@ -315,20 +358,28 @@ router.post('/create', authenticateToken, async (req, res) => {
         console.error('Error creating table in group:', error);
         return res.status(500).json({ error: 'Failed to create table' });
     }
-});
+};
+
+router.post('/create', authenticateToken, idempotencyGuard, handleCreateTable);
+router.post('/', authenticateToken, idempotencyGuard, handleCreateTable);
 
 /**
  * DELETE /api/tables/:tableId/players/:playerId
  * Delete player: only table creator / group owner / SUPER_ADMIN AND only if player has ZERO buy-ins;
  * else 400 "This player has buy-ins and cannot be deleted"
  */
-router.delete('/:tableId/players/:playerId', authenticateToken, async (req, res) => {
+router.delete('/:tableId/players/:playerId', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const { tableId, playerId } = req.params;
 
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
+        }
+        const resolvedTableId = table.id;
+
+        if (table.status === 'CLOSED' || table.is_active === 0) {
+            return res.status(400).json({ error: 'Table is closed. Deleting players is forbidden.' });
         }
 
         const isAllowed = await canManageTable(req.user.id, req.user.role, table);
@@ -336,7 +387,7 @@ router.delete('/:tableId/players/:playerId', authenticateToken, async (req, res)
             return res.status(403).json({ error: 'Permission denied to delete player' });
         }
 
-        const player = await get('SELECT * FROM players WHERE id = ? AND table_id = ? AND is_deleted = 0', [playerId, tableId]);
+        const player = await get('SELECT * FROM players WHERE id = ? AND table_id = ? AND is_deleted = 0', [playerId, resolvedTableId]);
         if (!player) {
             return res.status(404).json({ error: 'Player not found on this table' });
         }
@@ -344,7 +395,7 @@ router.delete('/:tableId/players/:playerId', authenticateToken, async (req, res)
         // Check if player has any buy-ins
         const buyInCountRow = await get(
             'SELECT COUNT(*) as cnt FROM buy_ins WHERE player_id = ? AND table_id = ? AND is_deleted = 0',
-            [playerId, tableId]
+            [playerId, resolvedTableId]
         );
 
         if (buyInCountRow && buyInCountRow.cnt > 0) {
@@ -368,26 +419,58 @@ router.delete('/:tableId/players/:playerId', authenticateToken, async (req, res)
 });
 
 /**
+/**
  * POST /api/tables/:id/players
  * Table creator or group owner manually adds player to table
  */
-router.post('/:id/players', authenticateToken, async (req, res) => {
+router.post('/:id/players', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const tableId = req.params.id;
-        const { name, userId } = req.body;
+        const { name, playerName, player_name, userId, user_id } = req.body;
+        const chosenName = (name || playerName || player_name || '').trim();
 
-        if (!name || !name.trim()) {
+        if (!chosenName) {
             return res.status(400).json({ error: 'Player name is required' });
         }
 
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
+        }
+        const resolvedTableId = table.id;
+
+        if (table.status === 'CLOSED' || table.is_active === 0) {
+            return res.status(400).json({ error: 'Table is closed. Adding players is forbidden.' });
         }
 
         const isAllowed = await canManageTable(req.user.id, req.user.role, table);
         if (!isAllowed) {
             return res.status(403).json({ error: 'Permission denied to add player' });
+        }
+
+        // Check if player with this name already exists in this table
+        const existing = await get(
+            'SELECT * FROM players WHERE table_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND is_deleted = 0',
+            [resolvedTableId, chosenName]
+        );
+
+        if (existing) {
+            const now = Date.now();
+            if (existing.status !== 'ACTIVE') {
+                await run('UPDATE players SET status = "ACTIVE", updated_at = ? WHERE id = ?', [now, existing.id]);
+                existing.status = 'ACTIVE';
+            }
+            return res.status(200).json({
+                message: 'Player already seated in this table',
+                player: {
+                    id: existing.id,
+                    tableId: resolvedTableId,
+                    userId: existing.user_id,
+                    name: existing.name,
+                    status: existing.status,
+                    createdAt: existing.created_at
+                }
+            });
         }
 
         const playerId = crypto.randomUUID();
@@ -396,14 +479,30 @@ router.post('/:id/players', authenticateToken, async (req, res) => {
         await run(
             `INSERT INTO players (id, table_id, user_id, name, status, created_at, server_id, updated_at, is_synced, is_deleted)
              VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 1, 0)`,
-            [playerId, tableId, userId || null, name.trim(), now, playerId, now]
+            [playerId, resolvedTableId, userId || null, chosenName, now, playerId, now]
         );
+
+        if (table.group_id && (table.has_entry_fee === 1 || table.has_entry_fee === true || (table.entry_fee && Number(table.entry_fee) > 0))) {
+            const existingEf = await get(
+                `SELECT id FROM entry_fee_records 
+                 WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                [resolvedTableId, tableId, chosenName]
+            );
+            if (!existingEf) {
+                const efId = crypto.randomUUID();
+                await run(
+                    `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                    [efId, table.group_id, resolvedTableId, table.name, chosenName, Number(table.entry_fee) || 0, now, efId, now]
+                );
+            }
+        }
 
         const newPlayer = {
             id: playerId,
-            tableId,
+            tableId: resolvedTableId,
             userId: userId || null,
-            name: name.trim(),
+            name: chosenName,
             status: 'ACTIVE',
             totalBuyIns: 0,
             totalExits: 0,
@@ -411,7 +510,7 @@ router.post('/:id/players', authenticateToken, async (req, res) => {
             createdAt: now
         };
 
-        emitToTable(tableId, 'player_added', newPlayer);
+        emitToTable(resolvedTableId, 'player_added', newPlayer);
         if (table.group_id) {
             emitToGroup(table.group_id, 'player_added', newPlayer);
         }
@@ -427,22 +526,27 @@ router.post('/:id/players', authenticateToken, async (req, res) => {
 });
 
 /**
- * POST /api/tables/:id/buy-ins
- * Manual buy-in recorded by table manager
+ * POST /api/tables/:id/buy-ins and /buyins
+ * Manual buy-in with auto-seat capability
  */
-router.post('/:id/buy-ins', authenticateToken, async (req, res) => {
+const handleRecordBuyIn = async (req, res) => {
     try {
         const tableId = req.params.id;
-        const { playerId, userId, username, amount, note } = req.body;
+        const { playerId, player_id, userId, user_id, username, name, playerName, player_name, amount, note } = req.body;
 
         const numAmount = Number(amount);
         if (isNaN(numAmount) || numAmount <= 0) {
             return res.status(400).json({ error: 'amount must be a positive number' });
         }
 
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
+        }
+        const resolvedTableId = table.id;
+
+        if (table.status === 'CLOSED' || table.is_active === 0) {
+            return res.status(400).json({ error: 'Table is closed. Recording transactions is forbidden.' });
         }
 
         const isAllowed = await canManageTable(req.user.id, req.user.role, table);
@@ -450,43 +554,99 @@ router.post('/:id/buy-ins', authenticateToken, async (req, res) => {
             return res.status(403).json({ error: 'Permission denied to record buy-in' });
         }
 
-        let player = null;
-        if (playerId) {
-            player = await get('SELECT * FROM players WHERE id = ? AND table_id = ? AND is_deleted = 0', [playerId, tableId]);
-        }
-        if (!player && userId) {
-            player = await get('SELECT * FROM players WHERE user_id = ? AND table_id = ? AND is_deleted = 0', [userId, tableId]);
-        }
-        if (!player && username) {
-            player = await get('SELECT * FROM players WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND table_id = ? AND is_deleted = 0', [username, tableId]);
-        }
+        const targetPlayerId = playerId || player_id;
+        const targetUserId = userId || user_id;
+        const targetName = (name || playerName || player_name || username || '').trim();
 
-        if (!player) {
-            return res.status(404).json({ error: 'Player not found in this table' });
+        let player = null;
+        if (targetPlayerId) {
+            player = await get('SELECT * FROM players WHERE id = ? AND table_id = ? AND is_deleted = 0', [targetPlayerId, resolvedTableId]);
+        }
+        if (!player && targetUserId) {
+            player = await get('SELECT * FROM players WHERE user_id = ? AND table_id = ? AND is_deleted = 0', [targetUserId, resolvedTableId]);
+        }
+        if (!player && targetName) {
+            player = await get('SELECT * FROM players WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND table_id = ? AND is_deleted = 0', [targetName, resolvedTableId]);
         }
 
         const now = Date.now();
-        if (player.status === 'EXITED') {
+
+        // AUTO-SEAT: if player not seated and name provided, seat them with ACTIVE status
+        if (!player) {
+            if (!targetName) {
+                return res.status(404).json({ error: 'Player not found in this table, and no name provided to auto-seat' });
+            }
+
+            const newPlayerId = crypto.randomUUID();
+            await run(
+                `INSERT INTO players (id, table_id, user_id, name, status, created_at, server_id, updated_at, is_synced, is_deleted)
+                 VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 1, 0)`,
+                [newPlayerId, resolvedTableId, targetUserId || null, targetName, now, newPlayerId, now]
+            );
+
+            if (table.group_id && (table.has_entry_fee === 1 || table.has_entry_fee === true || (table.entry_fee && Number(table.entry_fee) > 0))) {
+                const existingEf = await get(
+                    `SELECT id FROM entry_fee_records 
+                     WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                    [resolvedTableId, tableId, targetName]
+                );
+                if (!existingEf) {
+                    const efId = crypto.randomUUID();
+                    await run(
+                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                        [efId, table.group_id, resolvedTableId, table.name, targetName, Number(table.entry_fee) || 0, now, efId, now]
+                    );
+                }
+            }
+
+            player = {
+                id: newPlayerId,
+                table_id: resolvedTableId,
+                user_id: targetUserId || null,
+                name: targetName,
+                status: 'ACTIVE',
+                created_at: now
+            };
+
+            const newPlayerPayload = {
+                id: newPlayerId,
+                tableId: resolvedTableId,
+                userId: targetUserId || null,
+                name: targetName,
+                status: 'ACTIVE',
+                totalBuyIns: 0,
+                totalExits: 0,
+                balance: 0,
+                createdAt: now
+            };
+
+            emitToTable(resolvedTableId, 'player_added', newPlayerPayload);
+            if (table.group_id) {
+                emitToGroup(table.group_id, 'player_added', newPlayerPayload);
+            }
+        } else if (player.status === 'EXITED') {
             await run('UPDATE players SET status = "ACTIVE", updated_at = ? WHERE id = ?', [now, player.id]);
+            player.status = 'ACTIVE';
         }
 
         const buyInId = crypto.randomUUID();
         await run(
             `INSERT INTO buy_ins (id, table_id, player_id, amount, note, actor_user_id, created_at, server_id, updated_at, is_synced, is_deleted)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
-            [buyInId, tableId, player.id, numAmount, note || null, req.user.id, now, buyInId, now]
+            [buyInId, resolvedTableId, player.id, numAmount, note || null, req.user.id, now, buyInId, now]
         );
 
         const eventData = {
             buyInId,
-            tableId,
+            tableId: resolvedTableId,
             playerId: player.id,
             playerName: player.name,
             amount: numAmount,
             timestamp: now
         };
 
-        emitToTable(tableId, 'buyin_recorded', eventData);
+        emitToTable(resolvedTableId, 'buyin_recorded', eventData);
         if (table.group_id) {
             emitToGroup(table.group_id, 'buyin_recorded', eventData);
         }
@@ -494,37 +654,128 @@ router.post('/:id/buy-ins', authenticateToken, async (req, res) => {
         return res.status(201).json({
             message: 'Buy-in recorded',
             buyInId,
+            playerId: player.id,
+            playerName: player.name,
             amount: numAmount
         });
     } catch (err) {
         console.error('Error recording buy-in:', err);
         return res.status(500).json({ error: 'Failed to record buy-in' });
     }
-});
-
-// Backward-compatible alias
-router.post('/:id/buy-in-direct', authenticateToken, async (req, res, next) => {
-    req.url = `/${req.params.id}/buy-ins`;
-    router.handle(req, res, next);
-});
+};
 
 /**
- * POST /api/tables/:id/exits
- * Manual exit recorded by table manager
+ * PUT /api/tables/:id/buy-ins/:buyInId
+ * Update an existing buy-in record (amount, note)
  */
-router.post('/:id/exits', authenticateToken, async (req, res) => {
+const handleUpdateBuyIn = async (req, res) => {
     try {
         const tableId = req.params.id;
-        const { playerId, userId, username, amount, note } = req.body;
+        const buyInId = req.params.buyInId;
+        const { amount, note } = req.body;
 
         const numAmount = Number(amount);
         if (isNaN(numAmount) || numAmount < 0) {
-            return res.status(400).json({ error: 'amount must be a non-negative number' });
+            return res.status(400).json({ error: 'amount must be zero or a positive number' });
         }
 
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
+        }
+        const resolvedTableId = table.id;
+
+        if (table.status === 'CLOSED' || table.is_active === 0) {
+            return res.status(400).json({ error: 'Table is closed. Editing transactions is forbidden.' });
+        }
+
+        const isAllowed = await canManageTable(req.user.id, req.user.role, table);
+        if (!isAllowed) {
+            return res.status(403).json({ error: 'Permission denied to edit buy-in' });
+        }
+
+        const buyInRecord = await get(
+            'SELECT * FROM buy_ins WHERE (id = ? OR server_id = ?) AND (table_id = ? OR table_id = ?) AND is_deleted = 0',
+            [buyInId, buyInId, resolvedTableId, tableId]
+        );
+        if (!buyInRecord) {
+            return res.status(404).json({ error: 'Buy-in record not found' });
+        }
+
+        const now = Date.now();
+        const updatedNote = note !== undefined ? (note ? String(note).trim() : null) : buyInRecord.note;
+
+        await run(
+            `UPDATE buy_ins 
+             SET amount = ?, note = ?, updated_at = ? 
+             WHERE id = ?`,
+            [numAmount, updatedNote, now, buyInRecord.id]
+        );
+
+        const player = await get('SELECT * FROM players WHERE id = ?', [buyInRecord.player_id]);
+
+        const eventData = {
+            buyInId: buyInRecord.id,
+            tableId: resolvedTableId,
+            playerId: buyInRecord.player_id,
+            playerName: player ? player.name : null,
+            amount: numAmount,
+            note: updatedNote,
+            timestamp: buyInRecord.created_at,
+            updatedAt: now
+        };
+
+        emitToTable(resolvedTableId, 'buyin_updated', eventData);
+        emitToTable(resolvedTableId, 'table_updated', { tableId: resolvedTableId });
+        if (table.group_id) {
+            emitToGroup(table.group_id, 'buyin_updated', eventData);
+            emitToGroup(table.group_id, 'table_updated', { tableId: resolvedTableId });
+            emitToGroup(table.group_id, 'settlement_done', { groupId: table.group_id });
+        }
+
+        return res.status(200).json({
+            message: 'Buy-in updated',
+            buyInId: buyInRecord.id,
+            tableId: resolvedTableId,
+            playerId: buyInRecord.player_id,
+            amount: numAmount,
+            note: updatedNote,
+            updatedAt: now
+        });
+    } catch (err) {
+        console.error('Error updating buy-in:', err);
+        return res.status(500).json({ error: 'Failed to update buy-in' });
+    }
+};
+
+router.post('/:id/buy-ins', authenticateToken, idempotencyGuard, handleRecordBuyIn);
+router.post('/:id/buyins', authenticateToken, idempotencyGuard, handleRecordBuyIn);
+router.post('/:id/buy-in-direct', authenticateToken, idempotencyGuard, handleRecordBuyIn);
+router.put('/:id/buy-ins/:buyInId', authenticateToken, idempotencyGuard, handleUpdateBuyIn);
+router.put('/:id/buyins/:buyInId', authenticateToken, idempotencyGuard, handleUpdateBuyIn);
+
+/**
+ * POST /api/tables/:id/exits
+ * Manual exit with auto-seat capability
+ */
+const handleRecordExit = async (req, res) => {
+    try {
+        const tableId = req.params.id;
+        const { playerId, player_id, userId, user_id, username, name, playerName, player_name, amount, note } = req.body;
+
+        const numAmount = Number(amount);
+        if (isNaN(numAmount) || numAmount < 0) {
+            return res.status(400).json({ error: 'amount must be zero or a positive number' });
+        }
+
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
+        if (!table) {
+            return res.status(404).json({ error: 'Table not found' });
+        }
+        const resolvedTableId = table.id;
+
+        if (table.status === 'CLOSED' || table.is_active === 0) {
+            return res.status(400).json({ error: 'Table is closed. Recording transactions is forbidden.' });
         }
 
         const isAllowed = await canManageTable(req.user.id, req.user.role, table);
@@ -532,41 +783,83 @@ router.post('/:id/exits', authenticateToken, async (req, res) => {
             return res.status(403).json({ error: 'Permission denied to record exit' });
         }
 
-        let player = null;
-        if (playerId) {
-            player = await get('SELECT * FROM players WHERE id = ? AND table_id = ? AND is_deleted = 0', [playerId, tableId]);
-        }
-        if (!player && userId) {
-            player = await get('SELECT * FROM players WHERE user_id = ? AND table_id = ? AND is_deleted = 0', [userId, tableId]);
-        }
-        if (!player && username) {
-            player = await get('SELECT * FROM players WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND table_id = ? AND is_deleted = 0', [username, tableId]);
-        }
+        const targetPlayerId = playerId || player_id;
+        const targetUserId = userId || user_id;
+        const targetName = (name || playerName || player_name || username || '').trim();
 
-        if (!player) {
-            return res.status(404).json({ error: 'Player not found in this table' });
+        let player = null;
+        if (targetPlayerId) {
+            player = await get('SELECT * FROM players WHERE id = ? AND table_id = ? AND is_deleted = 0', [targetPlayerId, resolvedTableId]);
+        }
+        if (!player && targetUserId) {
+            player = await get('SELECT * FROM players WHERE user_id = ? AND table_id = ? AND is_deleted = 0', [targetUserId, resolvedTableId]);
+        }
+        if (!player && targetName) {
+            player = await get('SELECT * FROM players WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND table_id = ? AND is_deleted = 0', [targetName, resolvedTableId]);
         }
 
         const now = Date.now();
-        await run('UPDATE players SET status = "EXITED", updated_at = ? WHERE id = ?', [now, player.id]);
+
+        // AUTO-SEAT: if player not seated and name provided, seat them with EXITED status
+        if (!player) {
+            if (!targetName) {
+                return res.status(404).json({ error: 'Player not found in this table, and no name provided to auto-seat' });
+            }
+
+            const newPlayerId = crypto.randomUUID();
+            await run(
+                `INSERT INTO players (id, table_id, user_id, name, status, created_at, server_id, updated_at, is_synced, is_deleted)
+                 VALUES (?, ?, ?, ?, 'EXITED', ?, ?, ?, 1, 0)`,
+                [newPlayerId, resolvedTableId, targetUserId || null, targetName, now, newPlayerId, now]
+            );
+
+            player = {
+                id: newPlayerId,
+                table_id: resolvedTableId,
+                user_id: targetUserId || null,
+                name: targetName,
+                status: 'EXITED',
+                created_at: now
+            };
+
+            const newPlayerPayload = {
+                id: newPlayerId,
+                tableId: resolvedTableId,
+                userId: targetUserId || null,
+                name: targetName,
+                status: 'EXITED',
+                totalBuyIns: 0,
+                totalExits: 0,
+                balance: 0,
+                createdAt: now
+            };
+
+            emitToTable(resolvedTableId, 'player_added', newPlayerPayload);
+            if (table.group_id) {
+                emitToGroup(table.group_id, 'player_added', newPlayerPayload);
+            }
+        } else {
+            await run('UPDATE players SET status = "EXITED", updated_at = ? WHERE id = ?', [now, player.id]);
+            player.status = 'EXITED';
+        }
 
         const exitId = crypto.randomUUID();
         await run(
             `INSERT INTO exit_records (id, table_id, player_id, amount, note, actor_user_id, created_at, server_id, updated_at, is_synced, is_deleted)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
-            [exitId, tableId, player.id, numAmount, note || null, req.user.id, now, exitId, now]
+            [exitId, resolvedTableId, player.id, numAmount, note || null, req.user.id, now, exitId, now]
         );
 
         const eventData = {
             exitId,
-            tableId,
+            tableId: resolvedTableId,
             playerId: player.id,
             playerName: player.name,
             amount: numAmount,
             timestamp: now
         };
 
-        emitToTable(tableId, 'exit_recorded', eventData);
+        emitToTable(resolvedTableId, 'exit_recorded', eventData);
         if (table.group_id) {
             emitToGroup(table.group_id, 'exit_recorded', eventData);
         }
@@ -574,31 +867,116 @@ router.post('/:id/exits', authenticateToken, async (req, res) => {
         return res.status(201).json({
             message: 'Exit recorded',
             exitId,
+            playerId: player.id,
+            playerName: player.name,
             amount: numAmount
         });
     } catch (err) {
         console.error('Error recording exit:', err);
         return res.status(500).json({ error: 'Failed to record exit' });
     }
-});
+};
 
-// Backward-compatible alias
-router.post('/:id/exit-direct', authenticateToken, async (req, res, next) => {
-    req.url = `/${req.params.id}/exits`;
-    router.handle(req, res, next);
-});
+/**
+ * PUT /api/tables/:id/exits/:exitId
+ * Update an existing exit record (amount, note)
+ */
+const handleUpdateExit = async (req, res) => {
+    try {
+        const tableId = req.params.id;
+        const exitId = req.params.exitId;
+        const { amount, note } = req.body;
+
+        const numAmount = Number(amount);
+        if (isNaN(numAmount) || numAmount < 0) {
+            return res.status(400).json({ error: 'amount must be zero or a positive number' });
+        }
+
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
+        if (!table) {
+            return res.status(404).json({ error: 'Table not found' });
+        }
+        const resolvedTableId = table.id;
+
+        if (table.status === 'CLOSED' || table.is_active === 0) {
+            return res.status(400).json({ error: 'Table is closed. Editing transactions is forbidden.' });
+        }
+
+        const isAllowed = await canManageTable(req.user.id, req.user.role, table);
+        if (!isAllowed) {
+            return res.status(403).json({ error: 'Permission denied to edit exit' });
+        }
+
+        const exitRecord = await get(
+            'SELECT * FROM exit_records WHERE (id = ? OR server_id = ?) AND (table_id = ? OR table_id = ?) AND is_deleted = 0',
+            [exitId, exitId, resolvedTableId, tableId]
+        );
+        if (!exitRecord) {
+            return res.status(404).json({ error: 'Exit record not found' });
+        }
+
+        const now = Date.now();
+        const updatedNote = note !== undefined ? (note ? String(note).trim() : null) : exitRecord.note;
+
+        await run(
+            `UPDATE exit_records 
+             SET amount = ?, note = ?, updated_at = ? 
+             WHERE id = ?`,
+            [numAmount, updatedNote, now, exitRecord.id]
+        );
+
+        const player = await get('SELECT * FROM players WHERE id = ?', [exitRecord.player_id]);
+
+        const eventData = {
+            exitId: exitRecord.id,
+            tableId: resolvedTableId,
+            playerId: exitRecord.player_id,
+            playerName: player ? player.name : null,
+            amount: numAmount,
+            note: updatedNote,
+            timestamp: exitRecord.created_at,
+            updatedAt: now
+        };
+
+        emitToTable(resolvedTableId, 'exit_updated', eventData);
+        emitToTable(resolvedTableId, 'table_updated', { tableId: resolvedTableId });
+        if (table.group_id) {
+            emitToGroup(table.group_id, 'exit_updated', eventData);
+            emitToGroup(table.group_id, 'table_updated', { tableId: resolvedTableId });
+            emitToGroup(table.group_id, 'settlement_done', { groupId: table.group_id });
+        }
+
+        return res.status(200).json({
+            message: 'Exit updated',
+            exitId: exitRecord.id,
+            tableId: resolvedTableId,
+            playerId: exitRecord.player_id,
+            amount: numAmount,
+            note: updatedNote,
+            updatedAt: now
+        });
+    } catch (err) {
+        console.error('Error updating exit:', err);
+        return res.status(500).json({ error: 'Failed to update exit' });
+    }
+};
+
+router.post('/:id/exits', authenticateToken, idempotencyGuard, handleRecordExit);
+router.post('/:id/exit-direct', authenticateToken, idempotencyGuard, handleRecordExit);
+router.put('/:id/exits/:exitId', authenticateToken, idempotencyGuard, handleUpdateExit);
 
 /**
  * POST /api/tables/:id/close
  * Closes an active table
  */
-router.post('/:id/close', authenticateToken, async (req, res) => {
+router.post('/:id/close', authenticateToken, idempotencyGuard, async (req, res) => {
     try {
         const tableId = req.params.id;
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
         }
+        const resolvedTableId = table.id;
 
         const isAllowed = await canManageTable(req.user.id, req.user.role, table);
         if (!isAllowed) {
@@ -610,17 +988,18 @@ router.post('/:id/close', authenticateToken, async (req, res) => {
             `UPDATE tables 
              SET status = 'CLOSED', closed_at = ?, updated_at = ? 
              WHERE id = ?`,
-            [now, now, tableId]
+            [now, now, resolvedTableId]
         );
 
-        emitToTable(tableId, 'table_closed', { tableId, closedAt: now });
+        emitToTable(resolvedTableId, 'table_closed', { tableId: resolvedTableId, closedAt: now });
         if (table.group_id) {
-            emitToGroup(table.group_id, 'table_closed', { tableId, closedAt: now });
+            emitToGroup(table.group_id, 'table_closed', { tableId: resolvedTableId, closedAt: now });
+            emitToGroup(table.group_id, 'settlement_done', { groupId: table.group_id });
         }
 
         return res.status(200).json({
             message: 'Table closed',
-            tableId,
+            tableId: resolvedTableId,
             status: 'CLOSED',
             closedAt: now
         });
@@ -710,6 +1089,73 @@ router.get('/:id', authenticateToken, async (req, res) => {
         }
 
         const isClosed = table.status === 'CLOSED';
+        const isHost = Boolean(userId && table.creator_user_id === userId);
+        const isQuickTable = !table.group_id;
+        const isAllowedToManage = await canManageTable(userId, req.user?.role, table);
+
+        let myStats = null;
+        let myPlayer = null;
+        if (userId) {
+            myPlayer = await get(
+                `SELECT p.id, p.name, p.user_id, p.entry_fee_paid, u.username, u.display_name, u.avatar_id,
+                    COALESCE((SELECT SUM(amount) FROM buy_ins WHERE player_id = p.id AND is_deleted = 0), 0) as total_buy_ins,
+                    COALESCE((SELECT SUM(amount) FROM exit_records WHERE player_id = p.id AND is_deleted = 0), 0) as total_exits
+                 FROM players p
+                 LEFT JOIN users u ON p.user_id = u.id
+                 LEFT JOIN users me ON me.id = ?
+                 WHERE p.table_id = ?
+                   AND p.is_deleted = 0
+                   AND (
+                     p.user_id = ?
+                     OR (me.username IS NOT NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(me.username)))
+                     OR (me.display_name IS NOT NULL AND LOWER(TRIM(p.name)) = LOWER(TRIM(me.display_name)))
+                   )
+                 ORDER BY
+                   CASE WHEN p.user_id = ? THEN 0 ELSE 1 END,
+                   (COALESCE((SELECT SUM(amount) FROM buy_ins WHERE player_id = p.id AND is_deleted = 0), 0) +
+                    COALESCE((SELECT SUM(amount) FROM exit_records WHERE player_id = p.id AND is_deleted = 0), 0)) DESC
+                 LIMIT 1`,
+                [userId, table.id, userId, userId]
+            );
+            if (myPlayer) {
+                const totalBuyIns = Number(myPlayer.total_buy_ins) || 0;
+                const totalExits = Number(myPlayer.total_exits) || 0;
+                myStats = {
+                    playerId: myPlayer.id,
+                    name: myPlayer.display_name || myPlayer.name || myPlayer.username,
+                    avatarId: myPlayer.avatar_id || 'avatar_1',
+                    totalBuyIns,
+                    totalExits,
+                    netBalance: totalExits - totalBuyIns
+                };
+            }
+        }
+
+        let myEntryFeePaid = null;
+        const hasFee = Boolean((table.has_entry_fee === 1 || table.has_entry_fee === true || (table.entry_fee && Number(table.entry_fee) > 0)));
+        if (hasFee) {
+            if (myPlayer) {
+                const feeRec = await get(
+                    `SELECT paid FROM entry_fee_records 
+                     WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                    [table.id, table.id, myPlayer.name]
+                );
+                myEntryFeePaid = Boolean(myPlayer.entry_fee_paid || (feeRec && feeRec.paid));
+            } else if (isAllowedToManage) {
+                const tablePlayers = await all('SELECT entry_fee_paid, name FROM players WHERE table_id = ? AND is_deleted = 0', [table.id]);
+                const tableFees = await all('SELECT paid, player_name FROM entry_fee_records WHERE (table_id = ? OR table_id = ?) AND is_deleted = 0', [table.id, table.id]);
+                if (tablePlayers.length > 0 || tableFees.length > 0) {
+                    const anyUnpaid = tablePlayers.some(p => {
+                        const rec = tableFees.find(f => (f.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
+                        return !p.entry_fee_paid && (!rec || !rec.paid);
+                    }) || tableFees.some(f => !f.paid);
+                    myEntryFeePaid = !anyUnpaid;
+                } else {
+                    myEntryFeePaid = false;
+                }
+            }
+        }
+
         const formattedTable = {
             id: table.id,
             groupId: table.group_id,
@@ -720,15 +1166,24 @@ router.get('/:id', authenticateToken, async (req, res) => {
             isActive: !isClosed,
             hasEntryFee: Boolean(table.has_entry_fee),
             entryFee: table.entry_fee,
-            myEntryFeePaid: table.myEntryFeePaid != null ? Boolean(table.myEntryFeePaid) : null,
-            hasJoinedTable: Boolean(table.myPlayerId),
+            myEntryFeePaid: myEntryFeePaid != null ? Boolean(myEntryFeePaid) : (table.myEntryFeePaid != null ? Boolean(table.myEntryFeePaid) : null),
+            hasJoinedTable: Boolean(myPlayer || table.myPlayerId),
             createdAt: table.created_at,
             closedAt: table.closed_at,
             publishedAt: table.published_at,
-            playerCount: Number(table.playerCount) || 0
+            playerCount: Number(table.playerCount) || 0,
+            creator_user_id: table.creator_user_id,
+            creatorUserId: table.creator_user_id,
+            host_id: table.creator_user_id,
+            hostId: table.creator_user_id,
+            isHost,
+            isQuickTable,
+            isHostOrAdmin: Boolean(isAllowedToManage),
+            canManage: Boolean(isAllowedToManage),
+            myStats
         };
 
-        return res.status(200).json({ table: formattedTable });
+        return res.status(200).json({ table: formattedTable, myStats });
     } catch (error) {
         console.error('Error fetching table detail:', error);
         return res.status(500).json({ error: 'Internal server error while fetching table detail' });
@@ -741,14 +1196,14 @@ router.get('/:id', authenticateToken, async (req, res) => {
 router.get('/:id/status', authenticateToken, async (req, res) => {
     try {
         const tableId = req.params.id;
-        const table = await get('SELECT * FROM tables WHERE id = ? AND is_deleted = 0', [tableId]);
+        const table = await get('SELECT * FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
         if (!table) {
             return res.status(404).json({ error: 'Table not found' });
         }
 
         const isClosed = table.status === 'CLOSED';
         return res.status(200).json({
-            tableId,
+            tableId: table.id,
             status: table.status,
             isActive: !isClosed,
             closedAt: table.closed_at
@@ -765,6 +1220,8 @@ router.get('/:id/status', authenticateToken, async (req, res) => {
 router.get('/:id/players', authenticateToken, async (req, res) => {
     try {
         const tableId = req.params.id;
+        const table = await get('SELECT id FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
+        const resolvedTableId = table ? table.id : tableId;
         const rawPlayers = await all(
             `SELECT p.id, p.table_id, p.user_id, p.name, p.status, p.created_at, p.entry_fee_paid, 
                     u.username, u.display_name, u.avatar_id,
@@ -774,31 +1231,32 @@ router.get('/:id/players', authenticateToken, async (req, res) => {
              LEFT JOIN users u ON p.user_id = u.id
              WHERE p.table_id = ? AND p.is_deleted = 0
              ORDER BY p.created_at ASC`,
-            [tableId]
+            [resolvedTableId]
         );
 
         const players = rawPlayers.map(p => {
             const totalBuyIns = Number(p.total_buy_ins) || 0;
             const totalExits = Number(p.total_exits) || 0;
             const balance = totalExits - totalBuyIns;
+            const canonicalName = (p.display_name && p.display_name.trim()) || p.username || p.name;
             return {
                 id: p.id,
                 tableId: p.table_id,
                 userId: p.user_id,
-                name: p.name,
+                name: canonicalName,
                 status: p.status,
                 createdAt: p.created_at,
                 entryFeePaid: Boolean(p.entry_fee_paid),
-                username: p.username,
-                displayName: p.display_name || p.name,
-                avatarId: p.avatar_id || 'avatar_1',
+                username: p.username || null,
+                displayName: canonicalName,
+                avatarId: p.avatar_id || null,
                 totalBuyIns,
                 totalExits,
                 balance
             };
         });
 
-        return res.status(200).json({ tableId, players });
+        return res.status(200).json({ tableId: resolvedTableId, players });
     } catch (error) {
         console.error('Error fetching table players:', error);
         return res.status(500).json({ error: 'Failed to fetch table players' });
@@ -811,13 +1269,15 @@ router.get('/:id/players', authenticateToken, async (req, res) => {
 router.get('/:id/buy-ins', authenticateToken, async (req, res) => {
     try {
         const tableId = req.params.id;
+        const table = await get('SELECT id FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
+        const resolvedTableId = table ? table.id : tableId;
         const rawBuyIns = await all(
             `SELECT b.id, b.table_id, b.player_id, b.amount, b.note, b.created_at, p.name as player_name
              FROM buy_ins b
              JOIN players p ON b.player_id = p.id
              WHERE b.table_id = ? AND b.is_deleted = 0
              ORDER BY b.created_at ASC`,
-            [tableId]
+            [resolvedTableId]
         );
 
         const buyIns = rawBuyIns.map(b => ({
@@ -830,7 +1290,7 @@ router.get('/:id/buy-ins', authenticateToken, async (req, res) => {
             createdAt: b.created_at
         }));
 
-        return res.status(200).json({ tableId, buyIns });
+        return res.status(200).json({ tableId: resolvedTableId, buyIns });
     } catch (error) {
         console.error('Error fetching table buy-ins:', error);
         return res.status(500).json({ error: 'Failed to fetch table buy-ins' });
@@ -843,13 +1303,15 @@ router.get('/:id/buy-ins', authenticateToken, async (req, res) => {
 router.get('/:id/exits', authenticateToken, async (req, res) => {
     try {
         const tableId = req.params.id;
+        const table = await get('SELECT id FROM tables WHERE (id = ? OR server_id = ?) AND is_deleted = 0', [tableId, tableId]);
+        const resolvedTableId = table ? table.id : tableId;
         const rawExits = await all(
             `SELECT e.id, e.table_id, e.player_id, e.amount, e.note, e.created_at, p.name as player_name
              FROM exit_records e
              JOIN players p ON e.player_id = p.id
              WHERE e.table_id = ? AND e.is_deleted = 0
              ORDER BY e.created_at ASC`,
-            [tableId]
+            [resolvedTableId]
         );
 
         const exits = rawExits.map(e => ({
@@ -862,7 +1324,7 @@ router.get('/:id/exits', authenticateToken, async (req, res) => {
             createdAt: e.created_at
         }));
 
-        return res.status(200).json({ tableId, exits });
+        return res.status(200).json({ tableId: resolvedTableId, exits });
     } catch (error) {
         console.error('Error fetching table exits:', error);
         return res.status(500).json({ error: 'Failed to fetch table exits' });
@@ -897,6 +1359,74 @@ router.post('/:id/entry-fee-sync', authenticateToken, async (req, res) => {
                     [isPaid, now, tableId, playerName]
                 );
                 updatedCount += resUp.changes || 0;
+
+                const matchedPlayer = await get(
+                    `SELECT id FROM players WHERE table_id = ? AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                    [tableId, playerName]
+                );
+
+                const existingEf = await get(
+                    `SELECT id FROM entry_fee_records WHERE table_id = ? AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                    [tableId, playerName]
+                );
+
+                let efId = existingEf?.id;
+                if (existingEf) {
+                    await run(
+                        `UPDATE entry_fee_records SET paid = ?, updated_at = ?
+                         WHERE id = ?`,
+                        [isPaid, now, existingEf.id]
+                    );
+                } else if (table.group_id) {
+                    efId = crypto.randomUUID();
+                    await run(
+                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+                        [efId, table.group_id, tableId, table.name, playerName, Number(table.entry_fee) || 0, isPaid, now, efId, now]
+                    );
+                }
+
+                let syncPaidCount = null;
+                let syncSeatedCount = null;
+                const tPlayers = await all('SELECT id, name, entry_fee_paid FROM players WHERE table_id = ? AND is_deleted = 0', [tableId]);
+                const tFees = await all('SELECT player_name, paid FROM entry_fee_records WHERE table_id = ? AND is_deleted = 0', [tableId]);
+                syncSeatedCount = tPlayers.length;
+                syncPaidCount = tPlayers.filter(p => {
+                    const f = tFees.find(x => (x.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
+                    return Boolean(p.entry_fee_paid || (f && f.paid));
+                }).length;
+
+                if (table.group_id) {
+                    emitToGroup(table.group_id, 'entry_fee_updated', {
+                        groupId: table.group_id,
+                        feeId: efId,
+                        tableId,
+                        playerId: matchedPlayer?.id || null,
+                        playerName,
+                        paid: Boolean(isPaid),
+                        paidCount: syncPaidCount,
+                        seatedCount: syncSeatedCount
+                    });
+                }
+                emitToTable(tableId, 'entry_fee_updated', {
+                    groupId: table.group_id || null,
+                    feeId: efId,
+                    tableId,
+                    playerId: matchedPlayer?.id || null,
+                    playerName,
+                    paid: Boolean(isPaid),
+                    paidCount: syncPaidCount,
+                    seatedCount: syncSeatedCount
+                });
+                emitToTable(tableId, 'player_updated', {
+                    tableId,
+                    playerId: matchedPlayer?.id || null,
+                    playerName,
+                    entryFeePaid: Boolean(isPaid)
+                });
+                emitToTable(tableId, 'table_updated', {
+                    tableId
+                });
             }
         }
 
