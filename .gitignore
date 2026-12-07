@@ -19,9 +19,21 @@ htmlcov/
 # Environment
 .env
 .env.local
+.env.*
 *.env.*
 !web/.env.development
 !.env.example
+
+# Keys, Certificates, Keystores & Credentials
+*.pem
+*.key
+*.jks
+*.keystore
+*credentials*.json
+
+# Releases & Backups
+releases/*.apk
+backups/
 
 # Editors
 .vscode/
