@@ -579,7 +579,9 @@ class PokerRepository(
                     playerName = p.name,
                     amount = table.entryFee,
                     paid = p.entryFeePaid,
-                    timestamp = now
+                    timestamp = now,
+                    userId = p.userId,
+                    avatarId = p.avatarId
                 )
             }
             if (feeRecords.isNotEmpty()) {
@@ -674,6 +676,9 @@ class PokerRepository(
 
     fun getUnpaidEntryFeeRecordsByGroupId(groupId: String): Flow<List<EntryFeeRecord>> =
         entryFeeRecordDao.getUnpaidEntryFeeRecordsByGroupId(groupId)
+
+    suspend fun getEntryFeeRecordById(id: String): EntryFeeRecord? =
+        entryFeeRecordDao.getEntryFeeRecordById(id)
 
     suspend fun updateEntryFeeRecord(id: String, amount: Long, paid: Boolean) {
         entryFeeRecordDao.updateEntryFeeRecordAmountAndPaid(id, amount, paid)
@@ -829,6 +834,9 @@ class PokerRepository(
             obj.put("amount", ef.amount)
             obj.put("paid", ef.paid)
             obj.put("timestamp", ef.timestamp)
+            if (ef.userId != null) obj.put("userId", ef.userId)
+            if (ef.username != null) obj.put("username", ef.username)
+            if (ef.avatarId != null) obj.put("avatarId", ef.avatarId)
             entryFeesArray.put(obj)
         }
         root.put("entryFees", entryFeesArray)
@@ -999,7 +1007,10 @@ class PokerRepository(
                         playerName = obj.getString("playerName"),
                         amount = obj.getLong("amount"),
                         paid = obj.optBoolean("paid", false),
-                        timestamp = obj.optLong("timestamp", System.currentTimeMillis())
+                        timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
+                        userId = if (obj.isNull("userId")) null else obj.optString("userId").takeIf { it.isNotBlank() },
+                        username = if (obj.isNull("username")) null else obj.optString("username").takeIf { it.isNotBlank() },
+                        avatarId = if (obj.isNull("avatarId")) null else obj.optString("avatarId").takeIf { it.isNotBlank() }
                     )
                 )
             }

@@ -84,15 +84,19 @@ class GroupHistoryViewModel(
                     val isSuperAdmin = remoteRepository.tokenManager.getRole() == "SUPER_ADMIN"
                     _canManageEntryFees.value = isSuperAdmin || (body?.canManage == true) || (body?.isAdmin == true)
                     val roomRecords = serverList.map { dto ->
+                        val canonicalName = dto.displayName?.takeIf { it.isNotBlank() } ?: dto.playerName
                         EntryFeeRecord(
                             id = dto.id,
                             groupId = groupId,
                             tableId = dto.tableId ?: "",
                             tableName = dto.tableName ?: "",
-                            playerName = dto.playerName,
+                            playerName = canonicalName,
                             amount = dto.amount,
                             paid = dto.paid,
-                            timestamp = if (dto.timestamp > 0) dto.timestamp else System.currentTimeMillis()
+                            timestamp = if (dto.timestamp > 0) dto.timestamp else System.currentTimeMillis(),
+                            userId = dto.userId?.takeIf { it.isNotBlank() },
+                            username = dto.username?.takeIf { it.isNotBlank() },
+                            avatarId = dto.avatarId?.takeIf { it.isNotBlank() }
                         )
                     }
                     val deduplicated = deduplicateRecords(roomRecords)
@@ -104,15 +108,24 @@ class GroupHistoryViewModel(
         }
     }
 
+    private fun canonicalIdentityKey(record: EntryFeeRecord): String {
+        val uid = record.userId?.trim()
+        return if (!uid.isNullOrEmpty()) {
+            "user:$uid"
+        } else {
+            "guest:${record.playerName.trim().lowercase()}"
+        }
+    }
+
     private fun deduplicateRecords(records: List<EntryFeeRecord>): List<EntryFeeRecord> {
         val result = mutableListOf<EntryFeeRecord>()
         for (record in records) {
-            val normPlayer = record.playerName.trim().lowercase()
+            val recordIdentity = canonicalIdentityKey(record)
             val normTableId = record.tableId.trim()
             val normTableName = record.tableName.trim().lowercase()
 
             val existingIndex = result.indexOfFirst { existing ->
-                val samePlayer = existing.playerName.trim().lowercase() == normPlayer
+                val samePlayer = canonicalIdentityKey(existing) == recordIdentity
                 if (!samePlayer) return@indexOfFirst false
                 val sameTableId = normTableId.isNotBlank() && existing.tableId.trim() == normTableId
                 val sameTableName = normTableName.isNotBlank() && existing.tableName.trim().lowercase() == normTableName
@@ -126,7 +139,10 @@ class GroupHistoryViewModel(
                     amount = if (record.amount > 0) record.amount else existing.amount,
                     timestamp = maxOf(existing.timestamp, record.timestamp),
                     tableId = if (existing.tableId.isBlank()) record.tableId else existing.tableId,
-                    tableName = if (existing.tableName.isBlank()) record.tableName else existing.tableName
+                    tableName = if (existing.tableName.isBlank()) record.tableName else existing.tableName,
+                    userId = existing.userId ?: record.userId,
+                    username = existing.username ?: record.username,
+                    avatarId = existing.avatarId ?: record.avatarId
                 )
             } else {
                 result.add(record)
@@ -183,12 +199,19 @@ class GroupHistoryViewModel(
     fun updateEntryFeeRecord(id: String, amount: Long, paid: Boolean) {
         viewModelScope.launch {
             if (remoteRepository != null) {
+                val existingRecord = repository.getEntryFeeRecordById(id)
                 // Optimistic local update
                 repository.updateEntryFeeRecord(id, amount, paid)
                 try {
                     val groupObj = repository.getGroupById(groupId)
                     val targetGroupId = groupObj?.serverId ?: groupId
-                    val result = remoteRepository.updateEntryFeeRecord(targetGroupId, id, paid, amount)
+                    val result = remoteRepository.updateEntryFeeRecord(
+                        groupId = targetGroupId,
+                        feeId = id,
+                        paid = paid,
+                        amount = amount,
+                        userId = existingRecord?.userId
+                    )
                     if (result.isSuccess) {
                         val updated = result.getOrNull()
                         if (updated != null) {

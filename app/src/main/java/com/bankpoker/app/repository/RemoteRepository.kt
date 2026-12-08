@@ -1467,19 +1467,36 @@ class RemoteRepository(
         }
     }
 
+    data class EntryFeeStatusSyncItem(
+        val playerId: String? = null,
+        val userId: String? = null,
+        val playerName: String,
+        val isPaid: Boolean
+    )
+
     /**
-     * Sync table entry fee statuses to server for an online table
+     * Sync table entry fee statuses to server for an online table (preferring userId & playerId)
      */
     suspend fun syncEntryFeeStatuses(
         tableId: String,
         statuses: List<Pair<String, Boolean>>
+    ): Result<MessageResponse> = syncEntryFeeStatusesDetailed(
+        tableId = tableId,
+        statuses = statuses.map { (name, paid) -> EntryFeeStatusSyncItem(playerName = name, isPaid = paid) }
+    )
+
+    suspend fun syncEntryFeeStatusesDetailed(
+        tableId: String,
+        statuses: List<EntryFeeStatusSyncItem>
     ): Result<MessageResponse> = withContext(Dispatchers.IO) {
         try {
             val jsonArray = com.google.gson.JsonArray()
-            statuses.forEach { (playerName, isPaid) ->
+            statuses.forEach { item ->
                 val obj = JsonObject().apply {
-                    addProperty("playerName", playerName)
-                    addProperty("isPaid", isPaid)
+                    if (!item.playerId.isNullOrBlank()) addProperty("playerId", item.playerId)
+                    if (!item.userId.isNullOrBlank()) addProperty("userId", item.userId)
+                    addProperty("playerName", item.playerName)
+                    addProperty("isPaid", item.isPaid)
                 }
                 jsonArray.add(obj)
             }
@@ -1532,10 +1549,11 @@ class RemoteRepository(
         groupId: String,
         feeId: String,
         paid: Boolean,
-        amount: Long? = null
+        amount: Long? = null,
+        userId: String? = null
     ): Result<RemoteEntryFeeDto> = withContext(Dispatchers.IO) {
         try {
-            val request = UpdateEntryFeeRequest(paid = paid, amount = amount)
+            val request = UpdateEntryFeeRequest(paid = paid, amount = amount, userId = userId)
             val response = apiService.updateEntryFeeRecord(groupId, feeId, request, getAuthHeader())
             if (response.isSuccessful && response.body()?.entryFee != null) {
                 Result.success(response.body()!!.entryFee!!)

@@ -322,10 +322,16 @@ router.put('/profile', authenticateToken, async (req, res) => {
             [newUsername, newDisplayName, newAvatarId, now, userId]
         );
 
-        // Keep linked player seats synced with canonical display_name
+        // Keep linked player seats and entry fee records synced with canonical display_name
         await run(
             `UPDATE players
              SET name = ?, updated_at = ?
+             WHERE user_id = ? AND is_deleted = 0`,
+            [newDisplayName, now, userId]
+        );
+        await run(
+            `UPDATE entry_fee_records
+             SET player_name = ?, updated_at = ?
              WHERE user_id = ? AND is_deleted = 0`,
             [newDisplayName, now, userId]
         );
