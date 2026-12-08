@@ -199,7 +199,6 @@ CREATE TABLE IF NOT EXISTS entry_fee_records (
 CREATE INDEX IF NOT EXISTS idx_entry_fee_records_group ON entry_fee_records(group_id);
 CREATE INDEX IF NOT EXISTS idx_entry_fee_records_group_deleted ON entry_fee_records(group_id, is_deleted);
 CREATE INDEX IF NOT EXISTS idx_entry_fee_records_table_player ON entry_fee_records(table_id, player_name);
-CREATE INDEX IF NOT EXISTS idx_entry_fee_records_user ON entry_fee_records(user_id);
 
 -- 11. Unified Requests Table (Buy-In & Exit requests)
 CREATE TABLE IF NOT EXISTS requests (
