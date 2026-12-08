@@ -44,5 +44,17 @@ interface ExitRecordDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertExitRecords(exitRecords: List<ExitRecord>)
+
+    @Query("SELECT * FROM exit_records WHERE id = :id LIMIT 1")
+    suspend fun getExitRecordById(id: String): ExitRecord?
+
+    @Query("DELETE FROM exit_records WHERE id = :id")
+    suspend fun deleteExitRecordById(id: String)
+
+    @Query("UPDATE exit_records SET playerId = :newPlayerId WHERE playerId = :oldPlayerId")
+    suspend fun updatePlayerId(oldPlayerId: String, newPlayerId: String)
+
+    @Query("UPDATE exit_records SET tableId = :newTableId WHERE tableId = :oldTableId")
+    suspend fun updateTableId(oldTableId: String, newTableId: String)
 }
 

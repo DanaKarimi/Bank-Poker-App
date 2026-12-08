@@ -54,6 +54,9 @@ interface PlayerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlayers(players: List<Player>)
 
+    @Query("UPDATE players SET tableId = :newTableId WHERE tableId = :oldTableId")
+    suspend fun updateTableId(oldTableId: String, newTableId: String)
+
 
     @Query("""
         SELECT 

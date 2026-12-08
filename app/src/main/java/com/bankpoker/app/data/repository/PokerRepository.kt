@@ -156,6 +156,205 @@ class PokerRepository(
         return database?.cachedGroupMemberDao()?.getMembersByGroupId(groupId) ?: emptyList()
     }
 
+    /**
+     * Atomically replace a local offline Buy-In row with its authoritative serverId.
+     */
+    suspend fun rekeySyncedBuyIn(localId: String, serverId: String) {
+        if (localId.isBlank() || serverId.isBlank() || localId == serverId) return
+        val block: suspend () -> Unit = {
+            val existing = buyInDao.getBuyInById(localId)
+            buyInDao.deleteBuyInById(localId)
+            if (existing != null) {
+                buyInDao.insertBuyIns(listOf(existing.copy(id = serverId)))
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Atomically replace a local offline ExitRecord row with its authoritative serverId.
+     */
+    suspend fun rekeySyncedExit(localId: String, serverId: String) {
+        if (localId.isBlank() || serverId.isBlank() || localId == serverId) return
+        val block: suspend () -> Unit = {
+            val existing = exitRecordDao.getExitRecordById(localId)
+            exitRecordDao.deleteExitRecordById(localId)
+            if (existing != null) {
+                exitRecordDao.insertExitRecords(listOf(existing.copy(id = serverId)))
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Atomically remove/replace a local offline Payment row once synced to server.
+     */
+    suspend fun rekeySyncedPayment(localId: String, serverId: String? = null) {
+        if (localId.isBlank()) return
+        val block: suspend () -> Unit = {
+            val existing = paymentDao.getPaymentById(localId)
+            paymentDao.deletePaymentById(localId)
+            if (existing != null && !serverId.isNullOrBlank() && serverId != localId) {
+                paymentDao.insertPayments(listOf(existing.copy(id = serverId)))
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Atomically replace a local offline Player row with serverPlayerId and re-point BuyIns & Exits.
+     */
+    suspend fun rekeySyncedPlayer(localPlayerId: String, serverPlayerId: String) {
+        if (localPlayerId.isBlank() || serverPlayerId.isBlank() || localPlayerId == serverPlayerId) return
+        val block: suspend () -> Unit = {
+            val existingLocal = playerDao.getPlayerById(localPlayerId)
+            val existingServer = playerDao.getPlayerById(serverPlayerId)
+            if (existingLocal != null && existingServer == null) {
+                playerDao.insertPlayers(listOf(existingLocal.copy(id = serverPlayerId)))
+            }
+            buyInDao.updatePlayerId(localPlayerId, serverPlayerId)
+            exitRecordDao.updatePlayerId(localPlayerId, serverPlayerId)
+            playerDao.deletePlayer(localPlayerId)
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Atomically replace a local offline Table row with serverTableId and re-point Players, BuyIns & Exits.
+     */
+    suspend fun rekeySyncedTable(localTableId: String, serverTableId: String) {
+        if (localTableId.isBlank() || serverTableId.isBlank() || localTableId == serverTableId) return
+        val block: suspend () -> Unit = {
+            val existingLocal = pokerTableDao.getTableById(localTableId)
+            val existingServer = pokerTableDao.getTableById(serverTableId)
+            if (existingLocal != null && existingServer == null) {
+                pokerTableDao.insertTables(listOf(existingLocal.copy(id = serverTableId)))
+            }
+            playerDao.updateTableId(localTableId, serverTableId)
+            buyInDao.updateTableId(localTableId, serverTableId)
+            exitRecordDao.updateTableId(localTableId, serverTableId)
+            pokerTableDao.deleteTable(localTableId)
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Authoritative reconciliation for group tables:
+     * 1) Always purges local rows whose id is a mapped localId in sync_id_map.
+     * 2) When pending outbox count == 0, purges any local table for this group not present in serverTables.
+     */
+    suspend fun reconcileGroupTables(groupId: String, serverTables: List<PokerTable>) {
+        val block: suspend () -> Unit = {
+            val mappedLocalIds = database?.syncIdMapDao()?.getAllLocalIds()?.toSet() ?: emptySet()
+            val pendingCount = getPendingOutboxCount()
+            val serverIds = serverTables.map { it.id }.toSet()
+            val localTables = pokerTableDao.getTablesByGroupIdOnce(groupId)
+            for (localT in localTables) {
+                val isMappedStale = mappedLocalIds.contains(localT.id)
+                val isAbsentAuthoritative = pendingCount == 0 && !serverIds.contains(localT.id)
+                if (isMappedStale || isAbsentAuthoritative) {
+                    pokerTableDao.deleteTable(localT.id)
+                }
+            }
+            if (serverTables.isNotEmpty()) {
+                pokerTableDao.insertTables(serverTables.distinctBy { it.id })
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Authoritative reconciliation for table players.
+     */
+    suspend fun reconcileTablePlayers(tableId: String, serverPlayers: List<Player>) {
+        val block: suspend () -> Unit = {
+            val mappedLocalIds = database?.syncIdMapDao()?.getAllLocalIds()?.toSet() ?: emptySet()
+            val pendingCount = getPendingOutboxCount()
+            val serverIds = serverPlayers.map { it.id }.toSet()
+            val localPlayers = playerDao.getPlayersForTableOnce(tableId)
+            for (localP in localPlayers) {
+                val isMappedStale = mappedLocalIds.contains(localP.id)
+                val isAbsentAuthoritative = pendingCount == 0 && !serverIds.contains(localP.id)
+                if (isMappedStale || isAbsentAuthoritative) {
+                    playerDao.deletePlayer(localP.id)
+                }
+            }
+            if (serverPlayers.isNotEmpty()) {
+                playerDao.insertPlayers(serverPlayers.distinctBy { it.id })
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Authoritative reconciliation for table buy-ins.
+     */
+    suspend fun reconcileTableBuyIns(tableId: String, serverBuyIns: List<BuyIn>) {
+        val block: suspend () -> Unit = {
+            val mappedLocalIds = database?.syncIdMapDao()?.getAllLocalIds()?.toSet() ?: emptySet()
+            val pendingCount = getPendingOutboxCount()
+            val serverIds = serverBuyIns.map { it.id }.toSet()
+            val localBuyIns = buyInDao.getBuyInsByTableIdOnce(tableId)
+            for (localB in localBuyIns) {
+                val isMappedStale = mappedLocalIds.contains(localB.id)
+                val isAbsentAuthoritative = pendingCount == 0 && !serverIds.contains(localB.id)
+                if (isMappedStale || isAbsentAuthoritative) {
+                    buyInDao.deleteBuyInById(localB.id)
+                }
+            }
+            if (serverBuyIns.isNotEmpty()) {
+                buyInDao.insertBuyIns(serverBuyIns.distinctBy { it.id })
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Authoritative reconciliation for table exits.
+     */
+    suspend fun reconcileTableExits(tableId: String, serverExits: List<ExitRecord>) {
+        val block: suspend () -> Unit = {
+            val mappedLocalIds = database?.syncIdMapDao()?.getAllLocalIds()?.toSet() ?: emptySet()
+            val pendingCount = getPendingOutboxCount()
+            val serverIds = serverExits.map { it.id }.toSet()
+            val localExits = exitRecordDao.getExitRecordsByTableIdOnce(tableId)
+            for (localE in localExits) {
+                val isMappedStale = mappedLocalIds.contains(localE.id)
+                val isAbsentAuthoritative = pendingCount == 0 && !serverIds.contains(localE.id)
+                if (isMappedStale || isAbsentAuthoritative) {
+                    exitRecordDao.deleteExitRecordById(localE.id)
+                }
+            }
+            if (serverExits.isNotEmpty()) {
+                exitRecordDao.insertExitRecords(serverExits.distinctBy { it.id })
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
+    /**
+     * Authoritative reconciliation for group payments.
+     */
+    suspend fun reconcileGroupPayments(groupId: String, serverPayments: List<Payment>) {
+        val block: suspend () -> Unit = {
+            val mappedLocalIds = database?.syncIdMapDao()?.getAllLocalIds()?.toSet() ?: emptySet()
+            val pendingCount = getPendingOutboxCount()
+            val serverIds = serverPayments.map { it.id }.toSet()
+            val localPayments = paymentDao.getPaymentsByGroupIdOnce(groupId)
+            for (localPm in localPayments) {
+                val isMappedStale = mappedLocalIds.contains(localPm.id)
+                val isAbsentAuthoritative = pendingCount == 0 && !serverIds.contains(localPm.id)
+                if (isMappedStale || isAbsentAuthoritative) {
+                    paymentDao.deletePaymentById(localPm.id)
+                }
+            }
+            if (serverPayments.isNotEmpty()) {
+                paymentDao.insertPayments(serverPayments.distinctBy { it.id })
+            }
+        }
+        if (database != null) database.withTransaction { block() } else block()
+    }
+
 
     // Player operations
     fun getPlayersByTableId(tableId: String): Flow<List<Player>> = playerDao.getPlayersByTableId(tableId)
@@ -431,17 +630,19 @@ class PokerRepository(
         playerGroupDao.deleteGroup(groupId)
     }
 
-    suspend fun recordPayment(groupId: String, fromPlayer: String, toPlayer: String, amount: Long) {
-        if (amount <= 0) return
+    suspend fun recordPayment(groupId: String, fromPlayer: String, toPlayer: String, amount: Long): String? {
+        if (amount <= 0) return null
+        val paymentId = UUID.randomUUID().toString()
         paymentDao.insertPayment(
-            Payment(UUID.randomUUID().toString(), groupId, fromPlayer, toPlayer, amount, System.currentTimeMillis())
+            Payment(paymentId, groupId, fromPlayer, toPlayer, amount, System.currentTimeMillis())
         )
         applyToGroupBalance(groupId, fromPlayer, amount)
         applyToGroupBalance(groupId, toPlayer, -amount)
+        return paymentId
     }
 
-    suspend fun recordManualPayment(groupId: String, payerName: String, receiverName: String, amount: Long) {
-        recordPayment(groupId, payerName, receiverName, amount)
+    suspend fun recordManualPayment(groupId: String, payerName: String, receiverName: String, amount: Long): String? {
+        return recordPayment(groupId, payerName, receiverName, amount)
     }
 
     suspend fun updatePaymentAmount(paymentId: String, newAmount: Long) {

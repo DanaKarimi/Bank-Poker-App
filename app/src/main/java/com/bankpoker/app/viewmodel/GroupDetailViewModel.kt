@@ -378,9 +378,9 @@ class GroupDetailViewModel(
                     val mapped = serverList.map { it.toGroupTableItem() }
                     _serverTables.value = mapped
 
-                    // Cache in Room as fallback
+                    // Authoritative reconciliation in Room (purges stale localId rows when outbox is empty)
                     val roomTables = mapped.map { it.toPokerTable() }
-                    repository.cacheGroupTables(roomTables)
+                    repository.reconcileGroupTables(groupId, roomTables)
                 } else {
                     Log.w("GroupDetailVM", "Failed to fetch server tables: ${result.exceptionOrNull()?.message}")
                 }
@@ -472,12 +472,15 @@ class GroupDetailViewModel(
 
     fun recordManualPayment(payerName: String, receiverName: String, amount: Long) {
         viewModelScope.launch {
-            repository.recordManualPayment(groupId, payerName, receiverName, amount)
+            val localPaymentId = repository.recordManualPayment(groupId, payerName, receiverName, amount)
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
             if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
                 val res = remoteRepository.recordPayment(serverGroupId, payerName, receiverName, amount)
                 if (res.isSuccess) {
+                    if (localPaymentId != null) {
+                        repository.rekeySyncedPayment(localPaymentId, null)
+                    }
                     syncSettlementToServer()
                     syncGroupStatsToServer()
                 } else {
@@ -487,7 +490,7 @@ class GroupDetailViewModel(
                         put("toPlayer", receiverName)
                         put("amount", amount)
                     }
-                    repository.enqueueOutbox("ADD_PAYMENT", java.util.UUID.randomUUID().toString(), payload.toString())
+                    repository.enqueueOutbox("ADD_PAYMENT", localPaymentId ?: java.util.UUID.randomUUID().toString(), payload.toString())
                 }
             }
         }
@@ -605,12 +608,15 @@ class GroupDetailViewModel(
 
     fun recordPayment(fromPlayer: String, toPlayer: String, amount: Long) {
         viewModelScope.launch {
-            repository.recordPayment(groupId, fromPlayer, toPlayer, amount)
+            val localPaymentId = repository.recordPayment(groupId, fromPlayer, toPlayer, amount)
             val currentGroup = _group.value ?: repository.getGroupById(groupId)
             val serverGroupId = currentGroup?.serverId ?: currentGroup?.id ?: groupId
             if (currentGroup?.mode == "ONLINE" && remoteRepository != null) {
                 val res = remoteRepository.recordPayment(serverGroupId, fromPlayer, toPlayer, amount)
                 if (res.isSuccess) {
+                    if (localPaymentId != null) {
+                        repository.rekeySyncedPayment(localPaymentId, null)
+                    }
                     fetchServerSettlement()
                     syncGroupStatsToServer()
                 } else {
@@ -620,7 +626,7 @@ class GroupDetailViewModel(
                         put("toPlayer", toPlayer)
                         put("amount", amount)
                     }
-                    repository.enqueueOutbox("ADD_PAYMENT", java.util.UUID.randomUUID().toString(), payload.toString())
+                    repository.enqueueOutbox("ADD_PAYMENT", localPaymentId ?: java.util.UUID.randomUUID().toString(), payload.toString())
                 }
             }
         }

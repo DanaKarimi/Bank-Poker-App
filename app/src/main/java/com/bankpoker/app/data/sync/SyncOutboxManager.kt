@@ -138,6 +138,7 @@ class SyncOutboxManager(
                     val serverTableId = result.getOrNull()?.resolvedTableId ?: result.getOrNull()?.tableId
                     if (!serverTableId.isNullOrBlank()) {
                         repository.saveSyncIdMapping(op.targetId, serverTableId, "TABLE")
+                        repository.rekeySyncedTable(op.targetId, serverTableId)
                     }
                     Result.success(Unit)
                 } else Result.failure(result.exceptionOrNull() ?: Exception("createTable failed"))
@@ -155,10 +156,11 @@ class SyncOutboxManager(
                     val serverTableId = resObj?.getAsJsonObject("table")?.get("id")?.asString
                     if (!serverTableId.isNullOrBlank()) {
                         repository.saveSyncIdMapping(op.targetId, serverTableId, "TABLE")
+                        repository.rekeySyncedTable(op.targetId, serverTableId)
                     }
                     val code = resObj?.getAsJsonObject("table")?.get("code")?.asString
                     if (!code.isNullOrBlank()) {
-                        repository.updateTableCode(op.targetId, code, System.currentTimeMillis())
+                        repository.updateTableCode(serverTableId ?: op.targetId, code, System.currentTimeMillis())
                     }
                     Result.success(Unit)
                 } else Result.failure(result.exceptionOrNull() ?: Exception("createQuickTable failed"))
@@ -170,7 +172,7 @@ class SyncOutboxManager(
                     val code = result.getOrNull()?.get("code")?.asString
                     val pubAt = result.getOrNull()?.get("published_at")?.asLong ?: System.currentTimeMillis()
                     if (!code.isNullOrBlank()) {
-                        repository.updateTableCode(op.targetId, code, pubAt)
+                        repository.updateTableCode(resolvedTableId, code, pubAt)
                     }
                     Result.success(Unit)
                 } else Result.failure(result.exceptionOrNull() ?: Exception("publishTable failed"))
@@ -186,6 +188,7 @@ class SyncOutboxManager(
                     val serverPlayerId = result.getOrNull()?.getAsJsonObject("player")?.get("id")?.asString
                     if (!serverPlayerId.isNullOrBlank()) {
                         repository.saveSyncIdMapping(op.targetId, serverPlayerId, "PLAYER")
+                        repository.rekeySyncedPlayer(op.targetId, serverPlayerId)
                     }
                     Result.success(Unit)
                 } else Result.failure(result.exceptionOrNull() ?: Exception("addTablePlayer failed"))
@@ -207,13 +210,15 @@ class SyncOutboxManager(
                 )
                 if (result.isSuccess) {
                     val dto = result.getOrNull()
-                    val serverBuyInId = dto?.buyInId
-                    if (!serverBuyInId.isNullOrBlank()) {
-                        repository.saveSyncIdMapping(op.targetId, serverBuyInId, "BUY_IN")
-                    }
                     val serverPlayerId = dto?.playerId
                     if (!rawPlayerId.isNullOrBlank() && !serverPlayerId.isNullOrBlank()) {
                         repository.saveSyncIdMapping(rawPlayerId, serverPlayerId, "PLAYER")
+                        repository.rekeySyncedPlayer(rawPlayerId, serverPlayerId)
+                    }
+                    val serverBuyInId = dto?.buyInId
+                    if (!serverBuyInId.isNullOrBlank()) {
+                        repository.saveSyncIdMapping(op.targetId, serverBuyInId, "BUY_IN")
+                        repository.rekeySyncedBuyIn(op.targetId, serverBuyInId)
                     }
                     Result.success(Unit)
                 } else Result.failure(result.exceptionOrNull() ?: Exception("directBuyIn failed"))
@@ -235,13 +240,15 @@ class SyncOutboxManager(
                 )
                 if (result.isSuccess) {
                     val dto = result.getOrNull()
-                    val serverExitId = dto?.exitId
-                    if (!serverExitId.isNullOrBlank()) {
-                        repository.saveSyncIdMapping(op.targetId, serverExitId, "EXIT")
-                    }
                     val serverPlayerId = dto?.playerId
                     if (!rawPlayerId.isNullOrBlank() && !serverPlayerId.isNullOrBlank()) {
                         repository.saveSyncIdMapping(rawPlayerId, serverPlayerId, "PLAYER")
+                        repository.rekeySyncedPlayer(rawPlayerId, serverPlayerId)
+                    }
+                    val serverExitId = dto?.exitId
+                    if (!serverExitId.isNullOrBlank()) {
+                        repository.saveSyncIdMapping(op.targetId, serverExitId, "EXIT")
+                        repository.rekeySyncedExit(op.targetId, serverExitId)
                     }
                     Result.success(Unit)
                 } else Result.failure(result.exceptionOrNull() ?: Exception("directExit failed"))
@@ -286,7 +293,10 @@ class SyncOutboxManager(
                 val toPlayer = payload.get("toPlayer")?.asString ?: ""
                 val amount = payload.get("amount")?.asLong ?: 0L
                 val result = remoteRepository.recordPayment(groupId, fromPlayer, toPlayer, amount)
-                result.map { Unit }
+                if (result.isSuccess) {
+                    repository.rekeySyncedPayment(op.targetId, null)
+                    Result.success(Unit)
+                } else Result.failure(result.exceptionOrNull() ?: Exception("recordPayment failed"))
             }
             else -> {
                 Log.w("SyncOutbox", "Unknown operation type: ${op.operationType}")

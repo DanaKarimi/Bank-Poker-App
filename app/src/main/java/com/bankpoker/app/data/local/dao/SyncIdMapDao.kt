@@ -16,4 +16,7 @@ interface SyncIdMapDao {
 
     @Query("SELECT * FROM sync_id_map")
     suspend fun getAll(): List<SyncIdMapEntity>
+
+    @Query("SELECT localId FROM sync_id_map")
+    suspend fun getAllLocalIds(): List<String>
 }
