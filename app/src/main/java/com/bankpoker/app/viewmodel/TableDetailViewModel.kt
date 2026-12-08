@@ -213,16 +213,17 @@ class TableDetailViewModel(
 
             _isRefreshing.value = true
             try {
-                Log.d("TableDetail", "Refreshing table data from server for ONLINE table: $tableId")
+                val remoteTableId = repository.resolveServerId(tableId)
+                Log.d("TableDetail", "Refreshing table data from server for ONLINE table: $tableId (remote=$remoteTableId)")
 
-                // 1. Fetch and sync Players
-                val playersResult = remoteRepository.getTablePlayers(tableId)
+                // 1. Fetch and reconcile Players authoritatively
+                val playersResult = remoteRepository.getTablePlayers(remoteTableId)
                 if (playersResult.isSuccess) {
                     val remotePlayers = playersResult.getOrNull() ?: emptyList()
                     Log.d("TableDetail", "Fetched ${remotePlayers.size} players from server")
 
                     val roomPlayers = remotePlayers.map { dto ->
-                        val player = Player(
+                        Player(
                             id = dto.id,
                             tableId = tableId,
                             name = dto.name,
@@ -230,21 +231,8 @@ class TableDetailViewModel(
                             createdAt = if (dto.resolvedCreatedAt > 0) dto.resolvedCreatedAt else System.currentTimeMillis(),
                             entryFeePaid = dto.entryFeePaid || dto.entryFeePaidInt > 0
                         )
-                        Log.d("Room", "Inserted player: ${player.name} (id: ${player.id})")
-                        player
                     }
-                    if (roomPlayers.isNotEmpty()) {
-                        val localPlayers = repository.getPlayersForTableOnce(tableId)
-                        val serverIds = roomPlayers.map { it.id }.toSet()
-                        val serverNames = roomPlayers.map { it.name.trim().lowercase() }.toSet()
-                        localPlayers.forEach { localP ->
-                            if (!serverIds.contains(localP.id) && serverNames.contains(localP.name.trim().lowercase())) {
-                                Log.d("TableDetail", "Removing duplicate local player ${localP.name} (${localP.id}) in favor of server player")
-                                repository.deletePlayer(localP.id)
-                            }
-                        }
-                        repository.insertOrUpdatePlayers(roomPlayers.distinctBy { it.id })
-                    }
+                    repository.reconcileTablePlayers(tableId, roomPlayers)
                 } else {
                     Log.w("TableDetail", "Failed to fetch players: ${playersResult.exceptionOrNull()?.message}")
                 }
@@ -292,8 +280,8 @@ class TableDetailViewModel(
                 val stillPendingExitEdits = repository.getPendingOutbox().filter { it.operationType == "EDIT_EXIT" }.map { it.targetId }.toSet()
                 val stillPendingBuyInEdits = repository.getPendingOutbox().filter { it.operationType == "EDIT_BUY_IN" }.map { it.targetId }.toSet()
 
-                // 2. Fetch and sync Activity (all Buy-Ins & Exits)
-                val activityResult = remoteRepository.getTableActivity(tableId)
+                // 2. Fetch and reconcile Activity (all Buy-Ins & Exits) authoritatively
+                val activityResult = remoteRepository.getTableActivity(remoteTableId)
                 if (activityResult.isSuccess) {
                     val activity = activityResult.getOrNull()
                     val remoteBuyIns = activity?.buyIns ?: emptyList()
@@ -313,9 +301,7 @@ class TableDetailViewModel(
                                 createdAt = if (dto.resolvedCreatedAt > 0) dto.resolvedCreatedAt else System.currentTimeMillis()
                             )
                         }
-                    if (roomBuyIns.isNotEmpty()) {
-                        repository.insertOrUpdateBuyIns(roomBuyIns)
-                    }
+                    repository.reconcileTableBuyIns(tableId, roomBuyIns)
 
                     val roomExits = remoteExits
                         .filter { !stillPendingExitEdits.contains(it.id) }
@@ -329,12 +315,10 @@ class TableDetailViewModel(
                                 createdAt = if (dto.resolvedCreatedAt > 0) dto.resolvedCreatedAt else System.currentTimeMillis()
                             )
                         }
-                    if (roomExits.isNotEmpty()) {
-                        repository.insertOrUpdateExitRecords(roomExits)
-                    }
+                    repository.reconcileTableExits(tableId, roomExits)
                 } else {
                     // Fallback to individual endpoints
-                    val buyInsResult = remoteRepository.getTableBuyIns(tableId)
+                    val buyInsResult = remoteRepository.getTableBuyIns(remoteTableId)
                     if (buyInsResult.isSuccess) {
                         val remoteBuyIns = buyInsResult.getOrNull() ?: emptyList()
                         val roomBuyIns = remoteBuyIns
@@ -349,12 +333,10 @@ class TableDetailViewModel(
                                     createdAt = if (dto.resolvedCreatedAt > 0) dto.resolvedCreatedAt else System.currentTimeMillis()
                                 )
                             }
-                        if (roomBuyIns.isNotEmpty()) {
-                            repository.insertOrUpdateBuyIns(roomBuyIns)
-                        }
+                        repository.reconcileTableBuyIns(tableId, roomBuyIns)
                     }
 
-                    val exitsResult = remoteRepository.getTableExits(tableId)
+                    val exitsResult = remoteRepository.getTableExits(remoteTableId)
                     if (exitsResult.isSuccess) {
                         val remoteExits = exitsResult.getOrNull() ?: emptyList()
                         val roomExits = remoteExits
@@ -369,9 +351,7 @@ class TableDetailViewModel(
                                     createdAt = if (dto.resolvedCreatedAt > 0) dto.resolvedCreatedAt else System.currentTimeMillis()
                                 )
                             }
-                        if (roomExits.isNotEmpty()) {
-                            repository.insertOrUpdateExitRecords(roomExits)
-                        }
+                        repository.reconcileTableExits(tableId, roomExits)
                     }
                 }
 

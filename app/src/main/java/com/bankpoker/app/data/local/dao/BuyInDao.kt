@@ -41,5 +41,17 @@ interface BuyInDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBuyIns(buyIns: List<BuyIn>)
+
+    @Query("SELECT * FROM buy_ins WHERE id = :id LIMIT 1")
+    suspend fun getBuyInById(id: String): BuyIn?
+
+    @Query("DELETE FROM buy_ins WHERE id = :id")
+    suspend fun deleteBuyInById(id: String)
+
+    @Query("UPDATE buy_ins SET playerId = :newPlayerId WHERE playerId = :oldPlayerId")
+    suspend fun updatePlayerId(oldPlayerId: String, newPlayerId: String)
+
+    @Query("UPDATE buy_ins SET tableId = :newTableId WHERE tableId = :oldTableId")
+    suspend fun updateTableId(oldTableId: String, newTableId: String)
 }
 

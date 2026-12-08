@@ -45,9 +45,9 @@ $versionObj = [ordered]@{
     apkUrl      = "/releases/$versionedFileName"
     forceUpdate = $ForceUpdate
     whatsNew    = @(
-        "Full Offline-First mode: create tables, seat players, Buy-In, Exit & close tables offline",
-        "Zero-duplicate idempotent sync engine with automatic reconnect flush",
-        "Live offline queue counter & local-to-server ID mapping"
+        "Fixed duplicate offline + online entries after reconnect sync",
+        "Automatic cleanup of stale local offline rows on server reconciliation",
+        "Atomic local-to-server ID replacement in Room database"
     )
     sizeBytes   = $sizeBytes
     sizeMB      = $sizeMB
