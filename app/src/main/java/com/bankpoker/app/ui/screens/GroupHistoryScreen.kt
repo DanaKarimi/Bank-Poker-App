@@ -542,7 +542,10 @@ private fun PaymentHistoryCard(
 
 private data class PlayerEntryFeeGroup(
     val key: String,
+    val userId: String?,
     val playerName: String,
+    val username: String?,
+    val avatarId: String?,
     val records: List<EntryFeeRecord>,
     val paidCount: Int,
     val unpaidCount: Int,
@@ -565,10 +568,20 @@ private fun EntryFeesHistoryTab(
 
     val groupedPlayers = remember(entryFeeRecords) {
         entryFeeRecords
-            .groupBy { it.playerName.trim().lowercase(Locale.US) }
-            .map { (normKey, recs) ->
+            .groupBy { rec ->
+                val uid = rec.userId?.trim()
+                if (!uid.isNullOrEmpty()) {
+                    "user:$uid"
+                } else {
+                    "guest:${rec.playerName.trim().lowercase(Locale.US)}"
+                }
+            }
+            .map { (canonicalKey, recs) ->
                 val displayName = recs.firstOrNull { it.playerName.isNotBlank() }?.playerName?.trim()
                     ?: "Unknown Player"
+                val userId = recs.firstNotNullOfOrNull { it.userId?.takeIf { uid -> uid.isNotBlank() } }
+                val username = recs.firstNotNullOfOrNull { it.username?.takeIf { uname -> uname.isNotBlank() } }
+                val avatarId = recs.firstNotNullOfOrNull { it.avatarId?.takeIf { av -> av.isNotBlank() } }
                 // Unpaid tables first, then paid tables; newest first within each
                 val sortedRecords = recs.sortedWith(
                     compareBy<EntryFeeRecord> { it.paid }
@@ -577,8 +590,11 @@ private fun EntryFeesHistoryTab(
                 val paidRecs = sortedRecords.filter { it.paid }
                 val unpaidRecs = sortedRecords.filter { !it.paid }
                 PlayerEntryFeeGroup(
-                    key = normKey,
+                    key = canonicalKey,
+                    userId = userId,
                     playerName = displayName,
+                    username = username,
+                    avatarId = avatarId,
                     records = sortedRecords,
                     paidCount = paidRecs.size,
                     unpaidCount = unpaidRecs.size,
@@ -696,14 +712,32 @@ private fun PlayerEntryFeeAccordionCard(
 
                 // Name + Summary Line
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = group.playerName,
-                        color = Cream,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.bodyLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = group.playerName,
+                            color = Cream,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        val subtitleUsername = group.username?.takeIf {
+                            it.isNotBlank() && !it.equals(group.playerName, ignoreCase = true)
+                        }
+                        if (subtitleUsername != null) {
+                            Text(
+                                text = "@$subtitleUsername",
+                                color = Cream.copy(alpha = 0.5f),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     val amountSummary = if (hasUnpaid) {
                         if (group.paidAmount > 0L) {

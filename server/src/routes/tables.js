@@ -483,17 +483,38 @@ router.post('/:id/players', authenticateToken, idempotencyGuard, async (req, res
         );
 
         if (table.group_id && (table.has_entry_fee === 1 || table.has_entry_fee === true || (table.entry_fee && Number(table.entry_fee) > 0))) {
-            const existingEf = await get(
-                `SELECT id FROM entry_fee_records 
-                 WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
-                [resolvedTableId, tableId, chosenName]
-            );
+            let efUserId = userId || null;
+            let efCanonicalName = chosenName;
+            if (efUserId) {
+                const uRow = await get('SELECT username, display_name FROM users WHERE id = ?', [efUserId]);
+                if (uRow) {
+                    efCanonicalName = (uRow.display_name && uRow.display_name.trim()) || uRow.username || chosenName;
+                }
+            }
+            const existingEf = efUserId
+                ? await get(
+                    `SELECT id FROM entry_fee_records 
+                     WHERE (table_id = ? OR table_id = ?)
+                       AND (user_id = ? OR UPPER(TRIM(player_name)) = UPPER(TRIM(?)))
+                       AND is_deleted = 0`,
+                    [resolvedTableId, tableId, efUserId, efCanonicalName]
+                )
+                : await get(
+                    `SELECT id FROM entry_fee_records 
+                     WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                    [resolvedTableId, tableId, efCanonicalName]
+                );
             if (!existingEf) {
                 const efId = crypto.randomUUID();
                 await run(
-                    `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
-                     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
-                    [efId, table.group_id, resolvedTableId, table.name, chosenName, Number(table.entry_fee) || 0, now, efId, now]
+                    `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, user_id, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                    [efId, table.group_id, resolvedTableId, table.name, efUserId, efCanonicalName, Number(table.entry_fee) || 0, now, efId, now]
+                );
+            } else if (efUserId) {
+                await run(
+                    `UPDATE entry_fee_records SET user_id = COALESCE(user_id, ?), player_name = ?, updated_at = ? WHERE id = ?`,
+                    [efUserId, efCanonicalName, now, existingEf.id]
                 );
             }
         }
@@ -585,17 +606,38 @@ const handleRecordBuyIn = async (req, res) => {
             );
 
             if (table.group_id && (table.has_entry_fee === 1 || table.has_entry_fee === true || (table.entry_fee && Number(table.entry_fee) > 0))) {
-                const existingEf = await get(
-                    `SELECT id FROM entry_fee_records 
-                     WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
-                    [resolvedTableId, tableId, targetName]
-                );
+                let efUserId = targetUserId || null;
+                let efCanonicalName = targetName;
+                if (efUserId) {
+                    const uRow = await get('SELECT username, display_name FROM users WHERE id = ?', [efUserId]);
+                    if (uRow) {
+                        efCanonicalName = (uRow.display_name && uRow.display_name.trim()) || uRow.username || targetName;
+                    }
+                }
+                const existingEf = efUserId
+                    ? await get(
+                        `SELECT id FROM entry_fee_records 
+                         WHERE (table_id = ? OR table_id = ?)
+                           AND (user_id = ? OR UPPER(TRIM(player_name)) = UPPER(TRIM(?)))
+                           AND is_deleted = 0`,
+                        [resolvedTableId, tableId, efUserId, efCanonicalName]
+                    )
+                    : await get(
+                        `SELECT id FROM entry_fee_records 
+                         WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                        [resolvedTableId, tableId, efCanonicalName]
+                    );
                 if (!existingEf) {
                     const efId = crypto.randomUUID();
                     await run(
-                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
-                         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
-                        [efId, table.group_id, resolvedTableId, table.name, targetName, Number(table.entry_fee) || 0, now, efId, now]
+                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, user_id, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`,
+                        [efId, table.group_id, resolvedTableId, table.name, efUserId, efCanonicalName, Number(table.entry_fee) || 0, now, efId, now]
+                    );
+                } else if (efUserId) {
+                    await run(
+                        `UPDATE entry_fee_records SET user_id = COALESCE(user_id, ?), player_name = ?, updated_at = ? WHERE id = ?`,
+                        [efUserId, efCanonicalName, now, existingEf.id]
                     );
                 }
             }
@@ -1135,18 +1177,31 @@ router.get('/:id', authenticateToken, async (req, res) => {
         const hasFee = Boolean((table.has_entry_fee === 1 || table.has_entry_fee === true || (table.entry_fee && Number(table.entry_fee) > 0)));
         if (hasFee) {
             if (myPlayer) {
-                const feeRec = await get(
-                    `SELECT paid FROM entry_fee_records 
-                     WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
-                    [table.id, table.id, myPlayer.name]
-                );
+                let feeRec = null;
+                if (myPlayer.user_id) {
+                    feeRec = await get(
+                        `SELECT paid FROM entry_fee_records 
+                         WHERE (table_id = ? OR table_id = ?) AND user_id = ? AND is_deleted = 0
+                         ORDER BY paid DESC LIMIT 1`,
+                        [table.id, table.id, myPlayer.user_id]
+                    );
+                }
+                if (!feeRec) {
+                    feeRec = await get(
+                        `SELECT paid FROM entry_fee_records 
+                         WHERE (table_id = ? OR table_id = ?) AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0
+                         ORDER BY paid DESC LIMIT 1`,
+                        [table.id, table.id, myPlayer.name]
+                    );
+                }
                 myEntryFeePaid = Boolean(myPlayer.entry_fee_paid || (feeRec && feeRec.paid));
             } else if (isAllowedToManage) {
-                const tablePlayers = await all('SELECT entry_fee_paid, name FROM players WHERE table_id = ? AND is_deleted = 0', [table.id]);
-                const tableFees = await all('SELECT paid, player_name FROM entry_fee_records WHERE (table_id = ? OR table_id = ?) AND is_deleted = 0', [table.id, table.id]);
+                const tablePlayers = await all('SELECT user_id, entry_fee_paid, name FROM players WHERE table_id = ? AND is_deleted = 0', [table.id]);
+                const tableFees = await all('SELECT user_id, paid, player_name FROM entry_fee_records WHERE (table_id = ? OR table_id = ?) AND is_deleted = 0', [table.id, table.id]);
                 if (tablePlayers.length > 0 || tableFees.length > 0) {
                     const anyUnpaid = tablePlayers.some(p => {
-                        const rec = tableFees.find(f => (f.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
+                        const rec = (p.user_id ? tableFees.find(f => f.user_id && String(f.user_id) === String(p.user_id)) : null) ||
+                                    tableFees.find(f => (f.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
                         return !p.entry_fee_paid && (!rec || !rec.paid);
                     }) || tableFees.some(f => !f.paid);
                     myEntryFeePaid = !anyUnpaid;
@@ -1350,49 +1405,120 @@ router.post('/:id/entry-fee-sync', authenticateToken, async (req, res) => {
         const now = Date.now();
         let updatedCount = 0;
         for (const item of statuses) {
-            const playerName = item.playerName || item.name;
+            const rawPlayerName = (item.playerName || item.name || '').trim();
+            const itemPlayerId = item.playerId || item.player_id || null;
+            const itemUserId = item.userId || item.user_id || null;
             const isPaid = (item.isPaid === true || item.isPaid === 1) ? 1 : 0;
-            if (playerName) {
-                const resUp = await run(
-                    `UPDATE players SET entry_fee_paid = ?, updated_at = ?
-                     WHERE table_id = ? AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
-                    [isPaid, now, tableId, playerName]
-                );
-                updatedCount += resUp.changes || 0;
 
-                const matchedPlayer = await get(
-                    `SELECT id FROM players WHERE table_id = ? AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
-                    [tableId, playerName]
-                );
+            if (rawPlayerName || itemPlayerId || itemUserId) {
+                let matchedPlayer = null;
+                if (itemPlayerId) {
+                    matchedPlayer = await get(
+                        `SELECT p.id, p.user_id, p.name, u.username, u.display_name
+                         FROM players p LEFT JOIN users u ON u.id = p.user_id
+                         WHERE p.table_id = ? AND (p.id = ? OR p.server_id = ?) AND p.is_deleted = 0`,
+                        [tableId, itemPlayerId, itemPlayerId]
+                    );
+                }
+                if (!matchedPlayer && itemUserId) {
+                    matchedPlayer = await get(
+                        `SELECT p.id, p.user_id, p.name, u.username, u.display_name
+                         FROM players p LEFT JOIN users u ON u.id = p.user_id
+                         WHERE p.table_id = ? AND p.user_id = ? AND p.is_deleted = 0`,
+                        [tableId, itemUserId]
+                    );
+                }
+                if (!matchedPlayer && rawPlayerName) {
+                    matchedPlayer = await get(
+                        `SELECT p.id, p.user_id, p.name, u.username, u.display_name
+                         FROM players p LEFT JOIN users u ON u.id = p.user_id
+                         WHERE p.table_id = ? AND UPPER(TRIM(p.name)) = UPPER(TRIM(?)) AND p.is_deleted = 0`,
+                        [tableId, rawPlayerName]
+                    );
+                }
 
-                const existingEf = await get(
-                    `SELECT id FROM entry_fee_records WHERE table_id = ? AND UPPER(TRIM(player_name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
-                    [tableId, playerName]
-                );
+                const resolvedUserId = matchedPlayer?.user_id || itemUserId || null;
+                let canonicalName = rawPlayerName || matchedPlayer?.name || '';
+                if (matchedPlayer && (matchedPlayer.display_name || matchedPlayer.username)) {
+                    canonicalName = (matchedPlayer.display_name && matchedPlayer.display_name.trim()) || matchedPlayer.username || canonicalName;
+                } else if (resolvedUserId) {
+                    const uRow = await get('SELECT username, display_name FROM users WHERE id = ?', [resolvedUserId]);
+                    if (uRow) {
+                        canonicalName = (uRow.display_name && uRow.display_name.trim()) || uRow.username || canonicalName;
+                    }
+                }
+
+                if (matchedPlayer) {
+                    const resUp = await run(
+                        `UPDATE players SET entry_fee_paid = ?, updated_at = ? WHERE id = ?`,
+                        [isPaid, now, matchedPlayer.id]
+                    );
+                    updatedCount += resUp.changes || 0;
+                } else if (resolvedUserId) {
+                    const resUp = await run(
+                        `UPDATE players SET entry_fee_paid = ?, updated_at = ?
+                         WHERE table_id = ? AND user_id = ? AND is_deleted = 0`,
+                        [isPaid, now, tableId, resolvedUserId]
+                    );
+                    updatedCount += resUp.changes || 0;
+                } else if (rawPlayerName) {
+                    const resUp = await run(
+                        `UPDATE players SET entry_fee_paid = ?, updated_at = ?
+                         WHERE table_id = ? AND UPPER(TRIM(name)) = UPPER(TRIM(?)) AND is_deleted = 0`,
+                        [isPaid, now, tableId, rawPlayerName]
+                    );
+                    updatedCount += resUp.changes || 0;
+                }
+
+                let existingEf = null;
+                if (resolvedUserId) {
+                    existingEf = await get(
+                        `SELECT id FROM entry_fee_records
+                         WHERE table_id = ? AND user_id = ? AND is_deleted = 0`,
+                        [tableId, resolvedUserId]
+                    );
+                }
+                if (!existingEf && (canonicalName || rawPlayerName)) {
+                    existingEf = await get(
+                        `SELECT id FROM entry_fee_records
+                         WHERE table_id = ? AND (UPPER(TRIM(player_name)) = UPPER(TRIM(?)) OR UPPER(TRIM(player_name)) = UPPER(TRIM(?))) AND is_deleted = 0`,
+                        [tableId, canonicalName || rawPlayerName, rawPlayerName || canonicalName]
+                    );
+                }
 
                 let efId = existingEf?.id;
                 if (existingEf) {
                     await run(
-                        `UPDATE entry_fee_records SET paid = ?, updated_at = ?
+                        `UPDATE entry_fee_records
+                         SET paid = ?, user_id = COALESCE(?, user_id), player_name = ?, updated_at = ?
                          WHERE id = ?`,
-                        [isPaid, now, existingEf.id]
+                        [isPaid, resolvedUserId, canonicalName || rawPlayerName, now, existingEf.id]
                     );
+                    if (resolvedUserId) {
+                        await run(
+                            `UPDATE entry_fee_records
+                             SET paid = ?, player_name = ?, updated_at = ?
+                             WHERE table_id = ? AND user_id = ? AND is_deleted = 0 AND id != ?`,
+                            [isPaid, canonicalName || rawPlayerName, now, tableId, resolvedUserId, existingEf.id]
+                        );
+                    }
                 } else if (table.group_id) {
                     efId = crypto.randomUUID();
                     await run(
-                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
-                        [efId, table.group_id, tableId, table.name, playerName, Number(table.entry_fee) || 0, isPaid, now, efId, now]
+                        `INSERT INTO entry_fee_records (id, group_id, table_id, table_name, user_id, player_name, amount, paid, timestamp, server_id, updated_at, is_synced, is_deleted)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+                        [efId, table.group_id, tableId, table.name, resolvedUserId, canonicalName || rawPlayerName, Number(table.entry_fee) || 0, isPaid, now, efId, now]
                     );
                 }
 
                 let syncPaidCount = null;
                 let syncSeatedCount = null;
-                const tPlayers = await all('SELECT id, name, entry_fee_paid FROM players WHERE table_id = ? AND is_deleted = 0', [tableId]);
-                const tFees = await all('SELECT player_name, paid FROM entry_fee_records WHERE table_id = ? AND is_deleted = 0', [tableId]);
+                const tPlayers = await all('SELECT id, user_id, name, entry_fee_paid FROM players WHERE table_id = ? AND is_deleted = 0', [tableId]);
+                const tFees = await all('SELECT user_id, player_name, paid FROM entry_fee_records WHERE table_id = ? AND is_deleted = 0', [tableId]);
                 syncSeatedCount = tPlayers.length;
                 syncPaidCount = tPlayers.filter(p => {
-                    const f = tFees.find(x => (x.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
+                    const f = (p.user_id ? tFees.find(x => x.user_id && String(x.user_id) === String(p.user_id)) : null) ||
+                              tFees.find(x => (x.player_name || '').trim().toLowerCase() === (p.name || '').trim().toLowerCase());
                     return Boolean(p.entry_fee_paid || (f && f.paid));
                 }).length;
 
@@ -1402,7 +1528,8 @@ router.post('/:id/entry-fee-sync', authenticateToken, async (req, res) => {
                         feeId: efId,
                         tableId,
                         playerId: matchedPlayer?.id || null,
-                        playerName,
+                        userId: resolvedUserId,
+                        playerName: canonicalName || rawPlayerName,
                         paid: Boolean(isPaid),
                         paidCount: syncPaidCount,
                         seatedCount: syncSeatedCount
@@ -1413,7 +1540,8 @@ router.post('/:id/entry-fee-sync', authenticateToken, async (req, res) => {
                     feeId: efId,
                     tableId,
                     playerId: matchedPlayer?.id || null,
-                    playerName,
+                    userId: resolvedUserId,
+                    playerName: canonicalName || rawPlayerName,
                     paid: Boolean(isPaid),
                     paidCount: syncPaidCount,
                     seatedCount: syncSeatedCount
@@ -1421,7 +1549,8 @@ router.post('/:id/entry-fee-sync', authenticateToken, async (req, res) => {
                 emitToTable(tableId, 'player_updated', {
                     tableId,
                     playerId: matchedPlayer?.id || null,
-                    playerName,
+                    userId: resolvedUserId,
+                    playerName: canonicalName || rawPlayerName,
                     entryFeePaid: Boolean(isPaid)
                 });
                 emitToTable(tableId, 'table_updated', {

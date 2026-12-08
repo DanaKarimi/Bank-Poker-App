@@ -934,10 +934,17 @@ class TableDetailViewModel(
             val table = _uiState.value.table ?: repository.getTableById(tableId)
             val targetTableId = table?.id ?: tableId
             val currentPlayers = repository.getPlayersForTableOnce(tableId)
-            val statuses = currentPlayers.map { Pair(it.name, it.entryFeePaid) }
+            val statuses = currentPlayers.map {
+                RemoteRepository.EntryFeeStatusSyncItem(
+                    playerId = it.id,
+                    userId = it.userId,
+                    playerName = it.name,
+                    isPaid = it.entryFeePaid
+                )
+            }
             try {
                 Log.d("TableDetail", "Pushing entry fee statuses to server for table: $targetTableId")
-                remoteRepository.syncEntryFeeStatuses(targetTableId, statuses)
+                remoteRepository.syncEntryFeeStatusesDetailed(targetTableId, statuses)
             } catch (e: Exception) {
                 Log.e("TableDetail", "Failed to sync entry fee statuses to server: ${e.message}", e)
             }

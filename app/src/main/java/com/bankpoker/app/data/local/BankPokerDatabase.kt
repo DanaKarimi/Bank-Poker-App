@@ -46,7 +46,7 @@ import com.bankpoker.app.data.local.entity.CachedGroupMember
         SyncIdMapEntity::class,
         CachedGroupMember::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class BankPokerDatabase : RoomDatabase() {
@@ -194,6 +194,15 @@ abstract class BankPokerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `entry_fee_records` ADD COLUMN `userId` TEXT")
+                database.execSQL("ALTER TABLE `entry_fee_records` ADD COLUMN `username` TEXT")
+                database.execSQL("ALTER TABLE `entry_fee_records` ADD COLUMN `avatarId` TEXT")
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_entry_fee_records_userId` ON `entry_fee_records` (`userId`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: BankPokerDatabase? = null
 
@@ -203,7 +212,7 @@ abstract class BankPokerDatabase : RoomDatabase() {
                     context.applicationContext,
                     BankPokerDatabase::class.java,
                     "bank_poker_database"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
                 INSTANCE = instance
                 instance
             }

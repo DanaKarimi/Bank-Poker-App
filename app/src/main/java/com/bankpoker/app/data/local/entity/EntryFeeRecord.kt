@@ -8,7 +8,8 @@ import androidx.room.PrimaryKey
     tableName = "entry_fee_records",
     indices = [
         Index(value = ["groupId"], name = "index_entry_fee_records_groupId"),
-        Index(value = ["tableId"], name = "index_entry_fee_records_tableId")
+        Index(value = ["tableId"], name = "index_entry_fee_records_tableId"),
+        Index(value = ["userId"], name = "index_entry_fee_records_userId")
     ]
 )
 data class EntryFeeRecord(
@@ -20,5 +21,8 @@ data class EntryFeeRecord(
     val playerName: String,
     val amount: Long,
     val paid: Boolean = false,
-    val timestamp: Long
+    val timestamp: Long,
+    val userId: String? = null,
+    val username: String? = null,
+    val avatarId: String? = null
 )

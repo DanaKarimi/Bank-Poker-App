@@ -184,6 +184,7 @@ CREATE TABLE IF NOT EXISTS entry_fee_records (
     group_id TEXT NOT NULL,
     table_id TEXT NOT NULL,
     table_name TEXT NOT NULL,
+    user_id TEXT,
     player_name TEXT NOT NULL,
     amount INTEGER NOT NULL,
     paid INTEGER DEFAULT 0,
@@ -192,11 +193,13 @@ CREATE TABLE IF NOT EXISTS entry_fee_records (
     updated_at INTEGER NOT NULL,
     is_synced INTEGER DEFAULT 1,
     is_deleted INTEGER DEFAULT 0,
-    FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE
+    FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS idx_entry_fee_records_group ON entry_fee_records(group_id);
 CREATE INDEX IF NOT EXISTS idx_entry_fee_records_group_deleted ON entry_fee_records(group_id, is_deleted);
 CREATE INDEX IF NOT EXISTS idx_entry_fee_records_table_player ON entry_fee_records(table_id, player_name);
+CREATE INDEX IF NOT EXISTS idx_entry_fee_records_user ON entry_fee_records(user_id);
 
 -- 11. Unified Requests Table (Buy-In & Exit requests)
 CREATE TABLE IF NOT EXISTS requests (

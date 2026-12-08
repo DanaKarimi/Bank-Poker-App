@@ -816,6 +816,7 @@ class GroupDetailViewModel(
                         addProperty("groupId", ef.groupId)
                         addProperty("tableId", ef.tableId)
                         addProperty("tableName", ef.tableName)
+                        if (!ef.userId.isNullOrBlank()) addProperty("userId", ef.userId)
                         addProperty("playerName", ef.playerName)
                         addProperty("amount", ef.amount)
                         addProperty("paid", ef.paid)

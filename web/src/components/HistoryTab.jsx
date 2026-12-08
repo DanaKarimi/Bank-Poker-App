@@ -74,27 +74,35 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
     });
   };
 
-  // Group entry fees by normalized player identity/name, deduplicate by table, and sort unpaid-first
+  // Group entry fees strictly by canonical identity (user:<userId> or guest:<lowerName>), deduplicate by table, and sort unpaid-first
   const groupedEntryFees = useMemo(() => {
     const playerMap = new Map();
 
     for (const ef of entryFees) {
-      const rawName = (ef.playerName || ef.player_name || 'Unknown Player').trim();
-      const normKey = rawName.toLowerCase();
-      if (!playerMap.has(normKey)) {
-        playerMap.set(normKey, {
-          key: normKey,
-          playerName: rawName,
+      const uid = ef.userId || ef.user_id || null;
+      const displayName = (ef.displayName || ef.display_name || ef.playerName || ef.player_name || 'Unknown Player').trim();
+      const username = (ef.username || '').trim() || null;
+      const canonicalKey = ef.canonicalKey || (uid ? `user:${uid}` : `guest:${displayName.toLowerCase()}`);
+
+      if (!playerMap.has(canonicalKey)) {
+        playerMap.set(canonicalKey, {
+          key: canonicalKey,
+          userId: uid,
+          playerName: displayName,
+          displayName,
+          username,
           avatarId: ef.avatarId || ef.avatar_id || null,
           records: []
         });
       }
-      const group = playerMap.get(normKey);
+      const group = playerMap.get(canonicalKey);
+      if (!group.userId && uid) group.userId = uid;
+      if (!group.username && username) group.username = username;
       if (!group.avatarId && (ef.avatarId || ef.avatar_id)) {
         group.avatarId = ef.avatarId || ef.avatar_id;
       }
 
-      // Deduplicate by tableId or normalized tableName within the same player
+      // Deduplicate by tableId or normalized tableName within the same canonical player
       const normTableId = String(ef.tableId || ef.table_id || '').trim();
       const normTableName = String(ef.tableName || ef.table_name || '').trim().toLowerCase();
       const existingIdx = group.records.findIndex((r) => {
@@ -105,7 +113,10 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
 
       const normalizedRecord = {
         ...ef,
-        playerName: rawName,
+        userId: uid,
+        playerName: displayName,
+        displayName,
+        username,
         tableName: ef.tableName || ef.table_name || 'Table',
         amount: Number(ef.amount) || 0,
         paid: Boolean(ef.paid),
@@ -116,6 +127,8 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
         const prevRec = group.records[existingIdx];
         group.records[existingIdx] = {
           ...prevRec,
+          userId: prevRec.userId || normalizedRecord.userId,
+          username: prevRec.username || normalizedRecord.username,
           paid: prevRec.paid || normalizedRecord.paid,
           amount: normalizedRecord.amount > 0 ? normalizedRecord.amount : prevRec.amount,
           timestamp: Math.max(prevRec.timestamp, normalizedRecord.timestamp)
@@ -153,7 +166,7 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
       if (a.unpaidCount === 0 && b.unpaidCount > 0) return 1;
       if (b.unpaidCount !== a.unpaidCount) return b.unpaidCount - a.unpaidCount;
       if (b.unpaidAmount !== a.unpaidAmount) return b.unpaidAmount - a.unpaidAmount;
-      return a.playerName.localeCompare(b.playerName);
+      return a.displayName.localeCompare(b.displayName);
     });
 
     return groups;
@@ -285,7 +298,8 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
     try {
       await updateGroupEntryFee(groupId, ef.id, {
         paid: !ef.paid,
-        amount: ef.amount
+        amount: ef.amount,
+        ...(ef.userId ? { userId: ef.userId } : {})
       });
       // Optimistic update
       setEntryFees((prev) =>
@@ -317,7 +331,8 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
     try {
       await updateGroupEntryFee(groupId, editingEntryFee.id, {
         amount: numAmount,
-        paid: editEntryFeePaid
+        paid: editEntryFeePaid,
+        ...(editingEntryFee.userId ? { userId: editingEntryFee.userId } : {})
       });
       setEditingEntryFee(null);
       await fetchEntryFees();
@@ -371,7 +386,7 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
                 : 'text-cream-text/70 hover:text-cream-text'
             }`}
           >
-            Entry Fees ({entryFees.length})
+            Entry Fees ({groupedEntryFees.reduce((sum, g) => sum + g.records.length, 0)})
           </button>
         </div>
 
@@ -503,9 +518,17 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
                         size={40}
                       />
                       <div className="min-w-0 flex-1">
-                        <h4 className="font-bold text-cream-text text-sm truncate">
-                          {playerGroup.playerName}
-                        </h4>
+                        <div className="flex items-baseline gap-1.5 min-w-0">
+                          <h4 className="font-bold text-cream-text text-sm truncate">
+                            {playerGroup.displayName}
+                          </h4>
+                          {playerGroup.username &&
+                            playerGroup.username.toLowerCase() !== playerGroup.displayName.toLowerCase() && (
+                              <span className="text-[11px] text-cream-text/45 truncate shrink-0">
+                                @{playerGroup.username}
+                              </span>
+                            )}
+                        </div>
                         <div className="text-xs text-cream-text/70 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span>
                             {playerGroup.paidCount} Paid • {playerGroup.unpaidCount} Unpaid
@@ -802,7 +825,15 @@ const HistoryTab = ({ groupId, isAdmin = false, onRefreshBalances }) => {
             <form onSubmit={handleSaveEditEntryFee} className="space-y-4">
               <div className="bg-black/30 p-3 rounded-xl border border-gold-accent/20">
                 <div className="text-xs text-cream-text/60">Player</div>
-                <div className="text-sm font-bold text-cream-text">{editingEntryFee.playerName}</div>
+                <div className="text-sm font-bold text-cream-text">
+                  {editingEntryFee.displayName || editingEntryFee.playerName}
+                  {editingEntryFee.username &&
+                    editingEntryFee.username.toLowerCase() !== (editingEntryFee.displayName || editingEntryFee.playerName || '').toLowerCase() && (
+                      <span className="ml-1.5 text-xs font-normal text-cream-text/50">
+                        @{editingEntryFee.username}
+                      </span>
+                    )}
+                </div>
                 <div className="text-xs text-cream-text/60 mt-1">Table</div>
                 <div className="text-xs font-semibold text-gold-light">{editingEntryFee.tableName || 'Table'}</div>
               </div>

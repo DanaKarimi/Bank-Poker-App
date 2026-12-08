@@ -142,6 +142,7 @@ const normalizeRecord = (table, raw) => {
                 group_id: raw.group_id || raw.groupId || '',
                 table_id: raw.table_id || raw.tableId || '',
                 table_name: raw.table_name || raw.tableName || '',
+                user_id: raw.user_id || raw.userId || null,
                 player_name: raw.player_name || raw.playerName || '',
                 amount: Number(raw.amount || 0),
                 paid: (raw.paid === 1 || raw.paid === true) ? 1 : 0,

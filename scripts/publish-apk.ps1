@@ -45,9 +45,8 @@ $versionObj = [ordered]@{
     apkUrl      = "/releases/$versionedFileName"
     forceUpdate = $ForceUpdate
     whatsNew    = @(
-        "Fixed duplicate offline + online entries after reconnect sync",
-        "Automatic cleanup of stale local offline rows on server reconciliation",
-        "Atomic local-to-server ID replacement in Room database"
+        "Unified Entry Fee records across username & display name updates",
+        "Eliminated duplicate player entries in Group Entry Fee tracking"
     )
     sizeBytes   = $sizeBytes
     sizeMB      = $sizeMB
